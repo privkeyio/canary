@@ -1,3 +1,7 @@
+//! SSRF protection for outbound HTTP. Resolves a target URL, checks every address
+//! against an [`OutboundTargetPolicy`], and builds a client pinned to the validated
+//! addresses that does not follow redirects.
+
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -84,7 +88,7 @@ where
 async fn system_resolver(host: String, port: u16) -> io::Result<Vec<SocketAddr>> {
     lookup_host((host.as_str(), port))
         .await
-        .map(|addresses| addresses.collect())
+        .map(std::iter::Iterator::collect)
 }
 
 async fn resolve_allowed_addresses<F, Fut>(
@@ -140,11 +144,8 @@ fn is_allowed_ip(ip: IpAddr, policy: OutboundTargetPolicy) -> bool {
         OutboundTargetPolicy::PublicOnly => is_public_ip(ip),
         OutboundTargetPolicy::SelfHostedNtfy => {
             let ip = match ip {
-                IpAddr::V6(ip) => ip
-                    .to_ipv4_mapped()
-                    .map(IpAddr::V4)
-                    .unwrap_or(IpAddr::V6(ip)),
-                ip => ip,
+                IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+                ip @ IpAddr::V4(_) => ip,
             };
             is_self_hosted_webhook_ip(ip)
                 || matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
@@ -211,7 +212,7 @@ fn is_public_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{client_for_outbound_url, validate_outbound_url, OutboundTargetPolicy};
+    use super::{OutboundTargetPolicy, client_for_outbound_url, validate_outbound_url};
     use url::Url;
 
     #[tokio::test]
@@ -309,8 +310,8 @@ mod tests {
     #[tokio::test]
     async fn client_pins_hostname_to_validated_addresses_and_does_not_follow_redirects() {
         use std::sync::{
-            atomic::{AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicUsize, Ordering},
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

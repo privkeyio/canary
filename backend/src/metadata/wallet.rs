@@ -1,8 +1,11 @@
+//! Wallet storage: creating, looking up, updating and deleting wallets, ownership
+//! checks, balances and sync status, and the wallet selections the sync scheduler uses.
+
 use super::pool::MetadataDb;
-use super::types::*;
-use anyhow::{anyhow, Result};
-use bdk_wallet::rusqlite::{params, OptionalExtension, Row, ToSql};
-use tokio::task::spawn_blocking;
+use super::status::{WalletStatus, WalletType};
+use super::types::{NonSyncingWalletsSummary, WalletMetadata, calculate_wallet_color};
+use anyhow::{Result, anyhow};
+use bdk_wallet::rusqlite::{OptionalExtension, Row, ToSql, params};
 
 #[derive(Clone, Copy)]
 struct WalletMetadataRowOptions {
@@ -52,9 +55,7 @@ fn map_wallet_metadata_row(
         is_active,
         balance_fiat: None,
         fiat_currency: None,
-        wallet_type: row
-            .get::<_, String>(11)
-            .unwrap_or_else(|_| "descriptor".to_string()),
+        wallet_type: row.get(11)?,
         last_synced_at: row.get(12)?,
     })
 }
@@ -65,11 +66,9 @@ impl MetadataDb {
     // ============================
 
     pub async fn descriptor_exists(&self, descriptor: &str) -> Result<bool> {
-        let pool = self.pool.clone();
         let descriptor = descriptor.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM wallets WHERE descriptor = ?1",
                 params![descriptor],
@@ -77,7 +76,7 @@ impl MetadataDb {
             )?;
             Ok(count > 0)
         })
-        .await?
+        .await
     }
 
     /// Check if a descriptor already exists for a specific user
@@ -86,12 +85,10 @@ impl MetadataDb {
         descriptor: &str,
         user_id: &str,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let descriptor = descriptor.to_string();
         let user_id = user_id.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM wallets WHERE descriptor = ?1 AND user_id = ?2",
                 params![descriptor, user_id],
@@ -99,12 +96,7 @@ impl MetadataDb {
             )?;
             Ok(count > 0)
         })
-        .await?
-    }
-
-    /// Extract checksum from a Bitcoin descriptor
-    pub fn extract_checksum(&self, descriptor: &str) -> String {
-        extract_checksum(descriptor)
+        .await
     }
 
     pub async fn insert_wallet(
@@ -113,7 +105,7 @@ impl MetadataDb {
         descriptor: &str,
         user_id: &str,
     ) -> Result<String> {
-        self.insert_wallet_with_type(name, descriptor, user_id, "descriptor")
+        self.insert_wallet_with_type(name, descriptor, user_id, WalletType::Descriptor)
             .await
     }
 
@@ -122,7 +114,7 @@ impl MetadataDb {
         name: &str,
         descriptor: &str,
         user_id: &str,
-        wallet_type: &str,
+        wallet_type: WalletType,
     ) -> Result<String> {
         self.insert_wallet_with_type_and_checksum(name, descriptor, user_id, wallet_type, None)
             .await
@@ -136,18 +128,15 @@ impl MetadataDb {
         name: &str,
         descriptor: &str,
         user_id: &str,
-        wallet_type: &str,
+        wallet_type: WalletType,
         checksum_override: Option<&str>,
     ) -> Result<String> {
-        let pool = self.pool.clone();
         let name = name.to_string();
         let descriptor = descriptor.to_string();
         let user_id = user_id.to_string();
-        let wallet_type = wallet_type.to_string();
-        let checksum_override = checksum_override.map(|s| s.to_string());
+        let checksum_override = checksum_override.map(std::string::ToString::to_string);
 
-        spawn_blocking(move || -> Result<String> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let hex_color = calculate_wallet_color(&descriptor);
             let current_time = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -164,22 +153,20 @@ impl MetadataDb {
 
             conn.execute(
                 "INSERT INTO wallets (checksum, name, descriptor, hex_color, balance_total, last_activity, status, user_id, wallet_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![&checksum, &name, &descriptor, &hex_color, "0", &current_time, "pending", user_id, wallet_type],
+                params![&checksum, &name, &descriptor, &hex_color, "0", &current_time, WalletStatus::Pending, user_id, wallet_type],
             )?;
             Ok(checksum)
         })
-        .await?
+        .await
     }
 
     pub async fn get_wallet_by_descriptor(
         &self,
         descriptor: &str,
     ) -> Result<Option<WalletMetadata>> {
-        let pool = self.pool.clone();
         let descriptor = descriptor.to_string();
 
-        spawn_blocking(move || -> Result<Option<WalletMetadata>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT w.checksum, w.name, w.descriptor, w.hex_color, w.created_at, w.balance_total,
                         (SELECT MAX(COALESCE(t.confirmed_at, t.first_seen_at)) FROM transactions t WHERE t.wallet_checksum = w.checksum) as last_activity,
@@ -201,15 +188,13 @@ impl MetadataDb {
             .optional()
             .map_err(Into::into)
         })
-        .await?
+        .await
     }
 
     pub async fn get_wallet_by_checksum(&self, checksum: &str) -> Result<Option<WalletMetadata>> {
-        let pool = self.pool.clone();
         let checksum = checksum.to_string();
 
-        spawn_blocking(move || -> Result<Option<WalletMetadata>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT w.checksum, w.name, w.descriptor, w.hex_color, w.created_at, w.balance_total,
                         (SELECT MAX(COALESCE(t.confirmed_at, t.first_seen_at)) FROM transactions t WHERE t.wallet_checksum = w.checksum) as last_activity,
@@ -231,7 +216,7 @@ impl MetadataDb {
             .optional()
             .map_err(Into::into)
         })
-        .await?
+        .await
     }
 
     pub async fn update_wallet_by_checksum(
@@ -239,45 +224,38 @@ impl MetadataDb {
         wallet_checksum: &str,
         name: &str,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let name = name.to_string();
         let checksum = wallet_checksum.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let changes = conn.execute(
                 "UPDATE wallets SET name = ?1 WHERE checksum = ?2",
                 params![&name, checksum],
             )?;
             Ok(changes > 0)
         })
-        .await?
+        .await
     }
 
     /// Mark a wallet as deleted (soft delete) - used for non-blocking deletion
     pub async fn mark_wallet_as_deleted(&self, checksum: &str) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = checksum.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let changes = conn.execute(
                 "UPDATE wallets SET status = 'deleted' WHERE checksum = ?1",
                 params![checksum],
             )?;
             Ok(changes > 0)
         })
-        .await?
+        .await
     }
 
     /// Hard delete wallet from database (used after soft delete cleanup)
     pub async fn hard_delete_wallet_by_checksum(&self, checksum: &str) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = checksum.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
-
+        self.with_conn(move |conn| {
             // First delete notification_logs that reference this wallet's transactions
             // This prevents foreign key constraint failures when transactions are cascade deleted
             conn.execute(
@@ -290,7 +268,44 @@ impl MetadataDb {
                 conn.execute("DELETE FROM wallets WHERE checksum = ?1", params![checksum])?;
             Ok(changes > 0)
         })
-        .await?
+        .await
+    }
+
+    /// Hard deletes a wallet only if it is soft-deleted, so a wallet that is
+    /// still being created or in use can never be removed by cleanup.
+    ///
+    /// Returns whether a wallet row was deleted.
+    pub async fn hard_delete_soft_deleted_wallet(&self, checksum: &str) -> Result<bool> {
+        let checksum = checksum.to_string();
+
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            let is_soft_deleted = tx
+                .query_row(
+                    "SELECT 1 FROM wallets WHERE checksum = ?1 AND status = 'deleted'",
+                    params![checksum],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !is_soft_deleted {
+                return Ok(false);
+            }
+
+            // Notification logs reference the wallet's transactions, which the
+            // wallet delete cascades to, so they have to go first.
+            tx.execute(
+                "DELETE FROM notification_logs WHERE transaction_wallet_checksum = ?1",
+                params![checksum],
+            )?;
+            let changes = tx.execute(
+                "DELETE FROM wallets WHERE checksum = ?1 AND status = 'deleted'",
+                params![checksum],
+            )?;
+            tx.commit()?;
+            Ok(changes > 0)
+        })
+        .await
     }
 
     // ============================
@@ -302,12 +317,9 @@ impl MetadataDb {
     }
 
     pub async fn get_wallets_for_user(&self, user_id: Option<&str>) -> Result<Vec<WalletMetadata>> {
-        let pool = self.pool.clone();
-        let user_id = user_id.map(|id| id.to_string());
+        let user_id = user_id.map(std::string::ToString::to_string);
 
-        spawn_blocking(move || -> Result<Vec<WalletMetadata>> {
-            let conn = pool.get()?;
-
+        self.with_conn(move |conn| {
             let query = match user_id {
                 Some(_) => {
                     "SELECT w.checksum, w.name, w.descriptor, w.hex_color, w.created_at, w.balance_total,
@@ -353,7 +365,7 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(Into::into)
         })
-        .await?
+        .await
     }
 
     /// Get wallets for a user ordered by creation time (oldest first) for subscription limits enforcement
@@ -361,12 +373,9 @@ impl MetadataDb {
         &self,
         user_id: &str,
     ) -> Result<Vec<WalletMetadata>> {
-        let pool = self.pool.clone();
         let user_id = user_id.to_string();
 
-        spawn_blocking(move || -> Result<Vec<WalletMetadata>> {
-            let conn = pool.get()?;
-
+        self.with_conn(move |conn| {
             let query = "SELECT w.checksum, w.name, w.descriptor, w.hex_color, w.created_at, w.balance_total,
                                (SELECT MAX(COALESCE(t.confirmed_at, t.first_seen_at)) FROM transactions t WHERE t.wallet_checksum = w.checksum) as last_activity,
                                w.status, COUNT(c.id) as contact_count, w.user_id, w.is_active, w.wallet_type, w.last_synced_at
@@ -393,25 +402,23 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(Into::into)
         })
-        .await?
+        .await
     }
 
     pub async fn count_wallets_for_user(&self, user_id: &str) -> Result<usize> {
-        let pool = self.pool.clone();
         let user_id = user_id.to_string();
 
-        spawn_blocking(move || -> Result<usize> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             // Failed wallets are terminal recovery records in v1. They remain
             // visible and deletable, but do not block users from adding a replacement.
-            let count: i64 = conn.query_row(
+            let count: usize = conn.query_row(
                 "SELECT COUNT(*) FROM wallets WHERE user_id = ?1 AND status NOT IN ('deleted', 'failed')",
                 params![user_id],
                 |row| row.get(0),
             )?;
-            Ok(count as usize)
+            Ok(count)
         })
-        .await?
+        .await
     }
 
     pub async fn is_wallet_owned_by_user(
@@ -419,38 +426,38 @@ impl MetadataDb {
         wallet_checksum: &str,
         user_id: &str,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let user_id = user_id.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let exists: bool = conn
                 .prepare("SELECT 1 FROM wallets WHERE checksum = ?1 AND user_id = ?2")?
                 .exists(params![checksum, user_id])?;
             Ok(exists)
         })
-        .await?
+        .await
     }
 
-    /// Get all wallets for a specific tier that are due for sync
+    /// Get all wallets for a specific tier that are due for sync.
+    ///
+    /// The operator's tier interval overrides were loaded for the configured
+    /// network, which is the only network this process syncs.
     pub async fn get_wallets_for_tier_sync(
         &self,
         tier: &crate::subscription::SubscriptionTier,
         network: &crate::config::NetworkConfig,
     ) -> Result<Vec<WalletMetadata>> {
-        let pool = self.pool.clone();
-        let network = network.clone();
+        let sync_intervals = crate::subscription::TierSyncIntervals::defaults_for(network)
+            .with_overrides(self.sync_interval_overrides);
         let tier_str = match tier {
             crate::subscription::SubscriptionTier::Personal => "personal",
             crate::subscription::SubscriptionTier::Team => "team",
         }
         .to_string();
 
-        spawn_blocking(move || -> Result<Vec<WalletMetadata>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let tier_limits =
-                crate::subscription::SubscriptionTier::from(tier_str.clone()).limits(&network);
+                crate::subscription::SubscriptionTier::from(tier_str.clone()).limits(sync_intervals);
 
             let mut stmt = conn.prepare(
                 "SELECT w.checksum, w.name, w.descriptor, w.hex_color, w.balance_total,
@@ -516,7 +523,7 @@ impl MetadataDb {
                         is_active: true, // Query already filters for active wallets
                         balance_fiat: None,
                         fiat_currency: None,
-                        wallet_type: row.get::<_, String>(10).unwrap_or_else(|_| "descriptor".to_string()),
+                        wallet_type: row.get(10)?,
                     })
                 })?;
 
@@ -524,16 +531,12 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(Into::into)
         })
-        .await?
+        .await
     }
 
     /// Get summary of wallets that are not being synced due to subscription issues
     pub async fn get_non_syncing_wallets_summary(&self) -> Result<NonSyncingWalletsSummary> {
-        let pool = self.pool.clone();
-
-        spawn_blocking(move || -> Result<NonSyncingWalletsSummary> {
-            let conn = pool.get()?;
-
+        self.with_conn(move |conn| {
             // Count expired trials (trialing but past trial_ends_at)
             let expired_trials: usize = conn.query_row(
                 "SELECT COUNT(DISTINCT w.checksum)
@@ -608,15 +611,11 @@ impl MetadataDb {
                 total_non_syncing,
             })
         })
-        .await?
+        .await
     }
 
     pub async fn get_ready_wallets(&self) -> Result<Vec<WalletMetadata>> {
-        let pool = self.pool.clone();
-
-        spawn_blocking(move || -> Result<Vec<WalletMetadata>> {
-            let conn = pool.get()?;
-
+        self.with_conn(move |conn| {
             let query = "SELECT w.checksum, w.name, w.descriptor, w.hex_color,
                                 w.created_at, w.balance_total,
                                 (SELECT MAX(COALESCE(t.confirmed_at, t.first_seen_at)) FROM transactions t
@@ -646,18 +645,14 @@ impl MetadataDb {
 
             wallet_iter
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| anyhow!("Failed to query ready wallets: {}", e))
+                .map_err(|e| anyhow!("Failed to query ready wallets: {e}"))
         })
-        .await?
+        .await
     }
 
     /// Get all wallets marked as deleted
     pub async fn get_deleted_wallets(&self) -> Result<Vec<WalletMetadata>> {
-        let pool = self.pool.clone();
-
-        spawn_blocking(move || -> Result<Vec<WalletMetadata>> {
-            let conn = pool.get()?;
-
+        self.with_conn(move |conn| {
             let query = "SELECT w.checksum, w.name, w.descriptor, w.hex_color,
                                 w.created_at, w.balance_total,
                                 (SELECT MAX(COALESCE(t.confirmed_at, t.first_seen_at)) FROM transactions t
@@ -687,9 +682,9 @@ impl MetadataDb {
 
             wallet_iter
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| anyhow!("Failed to query deleted wallets: {}", e))
+                .map_err(|e| anyhow!("Failed to query deleted wallets: {e}"))
         })
-        .await?
+        .await
     }
 
     // ============================
@@ -701,26 +696,22 @@ impl MetadataDb {
         wallet_checksum: &str,
         balance_total: i64,
     ) -> Result<()> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
 
-        spawn_blocking(move || -> Result<()> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE wallets SET balance_total = ?1 WHERE checksum = ?2",
                 params![balance_total, checksum],
             )?;
             Ok(())
         })
-        .await?
+        .await
     }
 
     pub async fn update_wallet_last_synced(&self, checksum: &str) -> Result<()> {
-        let pool = self.pool.clone();
         let checksum = checksum.to_string();
 
-        spawn_blocking(move || -> Result<()> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let current_time = chrono::Utc::now()
                 .format("%Y-%m-%d %H:%M:%S%.3f")
                 .to_string();
@@ -730,23 +721,20 @@ impl MetadataDb {
             )?;
             Ok(())
         })
-        .await?
+        .await
     }
 
-    pub async fn update_wallet_status(&self, checksum: &str, status: &str) -> Result<()> {
-        let pool = self.pool.clone();
+    pub async fn update_wallet_status(&self, checksum: &str, status: WalletStatus) -> Result<()> {
         let checksum = checksum.to_string();
-        let status = status.to_string();
 
-        spawn_blocking(move || -> Result<()> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE wallets SET status = ?1 WHERE checksum = ?2",
                 params![status, checksum],
             )?;
             Ok(())
         })
-        .await?
+        .await
     }
 
     /// Atomically updates the wallet status, but only if the wallet has not
@@ -760,33 +748,29 @@ impl MetadataDb {
     pub async fn update_wallet_status_if_not_deleted(
         &self,
         checksum: &str,
-        status: &str,
+        status: WalletStatus,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = checksum.to_string();
-        let status = status.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let changes = conn.execute(
                 "UPDATE wallets SET status = ?1 WHERE checksum = ?2 AND status != 'deleted'",
                 params![status, checksum],
             )?;
             Ok(changes > 0)
         })
-        .await?
+        .await
     }
 
     /// Get all address watch checksums grouped by their descriptor.
     /// Used by sync to deduplicate Electrum queries for the same address.
-    pub async fn get_address_watches_grouped_by_descriptor(
-        &self,
+    pub fn get_address_watches_grouped_by_descriptor(
         wallets: &[WalletMetadata],
     ) -> std::collections::HashMap<String, Vec<WalletMetadata>> {
         let mut groups: std::collections::HashMap<String, Vec<WalletMetadata>> =
             std::collections::HashMap::new();
         for w in wallets {
-            if w.wallet_type == "address" {
+            if w.wallet_type == WalletType::Address {
                 groups
                     .entry(w.descriptor.clone())
                     .or_default()
@@ -797,18 +781,16 @@ impl MetadataDb {
     }
 
     pub async fn update_wallet_active_status(&self, checksum: &str, is_active: bool) -> Result<()> {
-        let pool = self.pool.clone();
         let checksum = checksum.to_string();
 
-        spawn_blocking(move || -> Result<()> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE wallets SET is_active = ? WHERE checksum = ?",
                 params![is_active, checksum],
             )?;
             Ok(())
         })
-        .await?
+        .await
     }
 }
 

@@ -1,4 +1,10 @@
-use crate::metadata::{Contact, Language, NotificationMethod, TransactionNotification};
+//! The [`NotificationProvider`] trait and [`NotificationManager`], which sends a
+//! notification through every registered provider, plus the rules for which contact
+//! methods receive which events.
+
+use crate::metadata::{
+    Contact, Language, NotificationMethod, TransactionNotification, TransactionStatus,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -19,6 +25,7 @@ pub struct ProviderInfo {
     pub config_schema: serde_json::Value,
 }
 
+// `async_trait` because providers are stored as `Arc<dyn NotificationProvider>`, and native `async fn` in traits is not dyn-compatible.
 #[async_trait]
 pub trait NotificationProvider: Send + Sync {
     async fn send_notification(
@@ -57,7 +64,7 @@ pub fn contact_allows_notification(
 
     match notification {
         TransactionNotification::Pending(tx) => {
-            if tx.transaction_status == "replaced" {
+            if tx.transaction_status == TransactionStatus::Replaced {
                 contact.notify_rbf
             } else if tx.parent_txid.is_some() {
                 contact.notify_cpfp
@@ -84,7 +91,7 @@ pub fn contact_allows_notification(
 pub fn notification_log_type(notification: &TransactionNotification) -> &'static str {
     match notification {
         TransactionNotification::Pending(tx) => {
-            if tx.transaction_status == "replaced" {
+            if tx.transaction_status == TransactionStatus::Replaced {
                 "rbf"
             } else if tx.parent_txid.is_some() {
                 "cpfp"
@@ -149,8 +156,7 @@ impl NotificationManager {
                 Ok(results)
             }
             None => Err(anyhow::anyhow!(
-                "Notification provider '{}' not found",
-                provider_name
+                "Notification provider '{provider_name}' not found"
             )),
         }
     }

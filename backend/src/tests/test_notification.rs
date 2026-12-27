@@ -5,7 +5,7 @@ use crate::metadata::{
 };
 use crate::nostr_provider::canonicalize_nostr_public_key;
 use crate::test_notification::{
-    load_saved_test_config, notification_destination_matches, SavedTestConfigError, SavedTestIds,
+    SavedTestConfigError, SavedTestIds, load_saved_test_config, notification_destination_matches,
 };
 use nostr_sdk::prelude::{Keys, ToBech32};
 use tempfile::tempdir;
@@ -262,17 +262,17 @@ async fn matches_nostr_npub_to_stored_hex() {
     };
 
     assert!(notification_destination_matches(
-        ProviderType::Nostr,
+        &ProviderType::Nostr,
         &npub,
         &method
     ));
     assert!(notification_destination_matches(
-        ProviderType::Nostr,
+        &ProviderType::Nostr,
         &hex,
         &method
     ));
     assert!(!notification_destination_matches(
-        ProviderType::Nostr,
+        &ProviderType::Nostr,
         Keys::generate().public_key().to_hex().as_str(),
         &method
     ));

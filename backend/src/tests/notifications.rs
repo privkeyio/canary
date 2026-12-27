@@ -1,24 +1,44 @@
 use crate::metadata::{
     BalanceAlertNotification, BalanceAlertType, Contact, EventType, Language, NotificationMethod,
-    ProviderType, Transaction, TransactionNotification,
+    ProviderType, Transaction, TransactionNotification, TransactionStatus,
 };
 
 // Test language constant for all tests
 const TEST_LANGUAGE: Language = Language::English;
 use crate::email_provider::EmailProvider;
 use crate::notifications::{
-    contact_allows_notification, notification_log_type, notification_methods_for_provider,
-    NotificationProvider, NotificationResult, ProviderInfo,
+    NotificationProvider, NotificationResult, ProviderInfo, contact_allows_notification,
+    notification_log_type, notification_methods_for_provider,
 };
 use crate::ntfy_provider::{NtfyAuth, NtfyProvider};
 use crate::twilio_provider::TwilioProvider;
 use async_trait::async_trait;
-use axum::{extract::State, http::HeaderMap, routing::post, Router};
-use once_cell::sync::Lazy;
-use std::sync::Arc;
-use std::sync::Mutex;
+use axum::{Router, extract::State, http::HeaderMap, routing::post};
 
-static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+use crate::config::{AppConfig, NetworkConfig, OperatingMode, SecretString, TwilioSettings};
+use std::sync::{Arc, Mutex};
+
+fn cloud_config(twilio: TwilioSettings) -> AppConfig {
+    AppConfig::new_for_test(
+        NetworkConfig::Regtest,
+        None,
+        "127.0.0.1:3000".to_string(),
+        "./database".to_string(),
+        OperatingMode::Cloud,
+        None,
+        None,
+    )
+    .with_twilio(twilio)
+}
+
+fn twilio_test_config() -> AppConfig {
+    cloud_config(TwilioSettings {
+        account_sid: Some("ACtest".to_string()),
+        auth_token: Some(SecretString::new("test")),
+        sender_id: Some("+15551234567".to_string()),
+        verify_service_sid: None,
+    })
+}
 
 fn create_test_transaction(
     transaction_type: EventType,
@@ -32,9 +52,9 @@ fn create_test_transaction(
         amount_sats,
         fee_sats: None,
         block_height: if confirmed { Some(100) } else { None },
-        first_seen_at: 1672574400,
-        confirmed_at: if confirmed { Some(1672574400) } else { None },
-        transaction_status: "pending".to_string(),
+        first_seen_at: 1_672_574_400,
+        confirmed_at: if confirmed { Some(1_672_574_400) } else { None },
+        transaction_status: TransactionStatus::Pending,
         replaced_by_txid: None,
         replaced_at: None,
         parent_txid: None,
@@ -114,7 +134,7 @@ fn test_contact_allows_notification_respects_transaction_type_checkboxes() {
 #[test]
 fn test_contact_allows_notification_respects_replacement_and_fee_bump_checkboxes() {
     let mut rbf_event = create_test_transaction(EventType::Send, 100_000, false);
-    rbf_event.transaction_status = "replaced".to_string();
+    rbf_event.transaction_status = TransactionStatus::Replaced;
     rbf_event.replaced_by_txid = Some("replacement-txid".to_string());
     let rbf = TransactionNotification::Pending(rbf_event);
 
@@ -137,7 +157,7 @@ fn test_contact_allows_notification_respects_replacement_and_fee_bump_checkboxes
 fn test_contact_allows_notification_treats_replaced_cpfp_as_rbf() {
     let mut transaction = create_test_transaction(EventType::Send, 100_000, false);
     transaction.parent_txid = Some("parent-txid".to_string());
-    transaction.transaction_status = "replaced".to_string();
+    transaction.transaction_status = TransactionStatus::Replaced;
     let notification = TransactionNotification::Pending(transaction);
 
     let mut contact = create_test_contact("Test User");
@@ -260,7 +280,7 @@ fn test_update_contact_request_preserves_omitted_notification_settings() {
 
 #[tokio::test]
 async fn test_ntfy_provider_info() {
-    let provider = NtfyProvider::new("https://ntfy.sh".to_string());
+    let provider = NtfyProvider::new("https://ntfy.sh");
     let info = provider.provider_info();
 
     assert_eq!(info.name, "ntfy");
@@ -316,7 +336,7 @@ fn test_notification_methods_for_provider_excludes_disabled_methods() {
 
 #[tokio::test]
 async fn test_ntfy_provider_custom_server() {
-    let provider = NtfyProvider::new("https://ntfy.example.com".to_string());
+    let provider = NtfyProvider::new("https://ntfy.example.com");
     let info = provider.provider_info();
 
     assert_eq!(info.name, "ntfy");
@@ -326,7 +346,7 @@ async fn test_ntfy_provider_custom_server() {
 
 #[tokio::test]
 async fn test_ntfy_send_notification() {
-    let provider = NtfyProvider::new("https://ntfy.sh".to_string());
+    let provider = NtfyProvider::new("https://ntfy.sh");
     let event = create_test_transaction(EventType::Receive, 100_000_000, true);
     let notification = TransactionNotification::Confirmed(event);
 
@@ -375,7 +395,7 @@ async fn test_trusted_ntfy_normalizes_server_url_and_preserves_auth() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let provider = NtfyProvider::with_trusted_auth(
-        format!("  http://{address}/  "),
+        &format!("  http://{address}/  "),
         NtfyAuth::BasicAuth {
             username: "umbrel".to_string(),
             password: "secret".to_string(),
@@ -409,7 +429,7 @@ async fn test_trusted_ntfy_normalizes_server_url_and_preserves_auth() {
 
 #[tokio::test]
 async fn test_ntfy_filters_only_ntfy_methods() {
-    let provider = NtfyProvider::new("https://ntfy.sh".to_string());
+    let provider = NtfyProvider::new("https://ntfy.sh");
     let event = create_test_transaction(EventType::Send, 50_000_000, false);
     let notification = TransactionNotification::Pending(event);
 
@@ -447,51 +467,35 @@ async fn test_ntfy_filters_only_ntfy_methods() {
 
 #[test]
 fn test_twilio_provider_creation() {
-    let _env_lock = ENV_LOCK.lock().unwrap();
-
-    // Test with test credentials
-    std::env::set_var("TWILIO_ACCOUNT_SID", "ACtest");
-    std::env::set_var("TWILIO_AUTH_TOKEN", "test");
-    std::env::set_var("TWILIO_SENDER_ID", "+15551234567");
-
-    let provider = TwilioProvider::from_env();
+    let provider = TwilioProvider::from_config(&twilio_test_config());
     assert!(provider.is_some());
 
     let provider = provider.unwrap();
     let info = provider.provider_info();
     assert_eq!(info.name, "twilio");
     assert_eq!(info.display_name, "SMS");
-
-    // Clean up
-    std::env::remove_var("TWILIO_ACCOUNT_SID");
-    std::env::remove_var("TWILIO_AUTH_TOKEN");
-    std::env::remove_var("TWILIO_SENDER_ID");
 }
 
 #[test]
 fn test_twilio_provider_missing_env() {
-    let _env_lock = ENV_LOCK.lock().unwrap();
+    let provider = TwilioProvider::from_config(&cloud_config(TwilioSettings::default()));
+    assert!(provider.is_none());
 
-    // Ensure env vars are not set
-    std::env::remove_var("TWILIO_ACCOUNT_SID");
-    std::env::remove_var("TWILIO_AUTH_TOKEN");
-    std::env::remove_var("TWILIO_SENDER_ID");
+    // An incomplete set of credentials does not enable SMS either.
+    let provider = TwilioProvider::from_config(&cloud_config(TwilioSettings {
+        sender_id: None,
+        ..twilio_test_config().twilio().clone()
+    }));
+    assert!(provider.is_none());
 
-    let provider = TwilioProvider::from_env();
+    // Restore drills never send SMS, even with complete credentials.
+    let provider = TwilioProvider::from_config(&twilio_test_config().with_restore_drill(true));
     assert!(provider.is_none());
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn test_twilio_send_notification() {
-    let _env_lock = ENV_LOCK.lock().unwrap();
-
-    // Test with test credentials
-    std::env::set_var("TWILIO_ACCOUNT_SID", "ACtest");
-    std::env::set_var("TWILIO_AUTH_TOKEN", "test");
-    std::env::set_var("TWILIO_SENDER_ID", "+15551234567");
-
-    let provider = TwilioProvider::from_env().unwrap();
+    let provider = TwilioProvider::from_config(&twilio_test_config()).unwrap();
     let event = create_test_transaction(EventType::Receive, 100_000_000, true);
     let notification = TransactionNotification::Confirmed(event);
 
@@ -518,23 +522,11 @@ async fn test_twilio_send_notification() {
         message,
         "Wallet activity confirmed\nWallet: Test Wallet\nEvent: Bitcoin Received\nAmount: 1 BTC"
     );
-
-    // Clean up
-    std::env::remove_var("TWILIO_ACCOUNT_SID");
-    std::env::remove_var("TWILIO_AUTH_TOKEN");
-    std::env::remove_var("TWILIO_SENDER_ID");
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn test_twilio_filters_only_sms_methods() {
-    let _env_lock = ENV_LOCK.lock().unwrap();
-
-    std::env::set_var("TWILIO_ACCOUNT_SID", "ACtest");
-    std::env::set_var("TWILIO_AUTH_TOKEN", "test");
-    std::env::set_var("TWILIO_SENDER_ID", "+15551234567");
-
-    let provider = TwilioProvider::from_env().unwrap();
+    let provider = TwilioProvider::from_config(&twilio_test_config()).unwrap();
     let event = create_test_transaction(EventType::Send, 50_000_000, false);
     let notification = TransactionNotification::Pending(event);
 
@@ -568,23 +560,11 @@ async fn test_twilio_filters_only_sms_methods() {
     assert_eq!(method.notification_target, "+4712345678");
     assert!(message.contains("0,5 BTC")); // Norwegian formatting
     assert_eq!(results[1].0.notification_target, "+4798765432");
-
-    // Clean up
-    std::env::remove_var("TWILIO_ACCOUNT_SID");
-    std::env::remove_var("TWILIO_AUTH_TOKEN");
-    std::env::remove_var("TWILIO_SENDER_ID");
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn test_email_provider_unconfigured_filters_only_email_methods() {
-    let _env_lock = ENV_LOCK.lock().unwrap();
-
-    std::env::remove_var("RESEND_API_KEY");
-    std::env::remove_var("RESEND_FROM_EMAIL");
-    std::env::remove_var("RESEND_FROM_NAME");
-
-    let provider = EmailProvider::new();
+    let provider = EmailProvider::new(false);
     let event = create_test_transaction(EventType::Receive, 100_000_000, true);
     let notification = TransactionNotification::Confirmed(event);
 

@@ -1,14 +1,22 @@
 [package]
 name = "canary"
-version = "1.7.1"
-edition = "2021"
+version = "1.7.4"
+edition = "2024"
+rust-version = "1.97"
+description = "Self-hosted Bitcoin wallet monitoring with transaction and balance alerts"
+license-file = "../LICENSE.md"
+repository = "https://github.com/schjonhaug/canary"
+publish = false
 
 [lib]
 name = "canary"
 path = "src/lib.rs"
 
 [dependencies]
-bdk_wallet = { version = "~3.2", features = ["rusqlite"] }
+# Held at 3.2.0: 3.2.1 drops pending spends whose signatures it cannot verify, which includes the
+# SIGHASH_UNIFIED ones Knots makes by default, so their alerts would wait for a confirmation. Lift
+# this once the forks below can verify that hash type (tests/unified_sighash_tests.rs).
+bdk_wallet = { version = "=3.2.0", features = ["rusqlite"] }
 bdk_electrum = "~0.24"
 miniscript = "13.1"
 axum = "0.8"
@@ -17,6 +25,7 @@ tokio = { version = "1.46", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
+thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
 dotenvy = "0.15"
@@ -38,13 +47,12 @@ hmac = "0.13"
 hex = "0.4"
 argon2 = { version = "0.6", features = ["rand_core"] }
 uuid = { version = "1", features = ["v4"] }
-resend-rs = "0.24"
+resend-rs = { version = "0.24", default-features = false, features = ["rustls-tls"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 regex = "1.10"
 futures = "0.3"
-once_cell = "1.20"
 xyzpub = "0.3"
 rust-i18n = "4"
 iso_currency = "0.7.0"
@@ -60,57 +68,90 @@ tokio-tungstenite = "0.30"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3.3"
-xyzpub = "0.3"
 
-# System tests configuration
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Documentation lints that would demand boilerplate sections on every fallible
+# function; errors and panics are documented where they are not obvious.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+# Naming heuristics that flag domain pairs such as `sent`/`spent`.
+similar_names = "allow"
+# Request, preference and config structs mirror independent on/off settings.
+struct_excessive_bools = "allow"
+# Field names mirror database columns and API fields (`threshold_sats`, ...).
+struct_field_names = "allow"
+
+[features]
+# Builds the Docker regtest scenarios in system_tests/. Without it, `cargo test`
+# and `cargo clippy --all-targets` skip those targets. Run them with
+# ./run-system-tests.sh, and lint them with `--features system-tests`.
+system-tests = []
+
+# Docker regtest system tests. Every target needs the `system-tests` feature.
 [[test]]
 name = "two_stage_send_scenarios"
 path = "system_tests/two_stage_send_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
-name = "high_index_scanning" 
+name = "high_index_scanning"
 path = "system_tests/high_index_scanning.rs"
-
+required-features = ["system-tests"]
 
 [[test]]
 name = "advanced_transactions"
 path = "system_tests/advanced_transactions.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "mined_directly_scenarios"
 path = "system_tests/mined_directly_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "transaction_timestamp_scenarios"
 path = "system_tests/transaction_timestamp_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "balance_alert_scenarios"
 path = "system_tests/balance_alert_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "utxo_consolidation_scenarios"
 path = "system_tests/utxo_consolidation_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "self_send_scenarios"
 path = "system_tests/self_send_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "wallet_recovery_scenarios"
 path = "system_tests/wallet_recovery_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "batch_transaction_scenarios"
 path = "system_tests/batch_transaction_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "mempool_chain_scenarios"
 path = "system_tests/mempool_chain_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "address_watch_scenarios"
 path = "system_tests/address_watch_scenarios.rs"
+required-features = ["system-tests"]
 
 [[test]]
 name = "blake2b_hardfork_headers"
@@ -124,9 +165,11 @@ path = "system_tests/blake2b_hardfork_headers.rs"
 # Both crates are pinned to an immutable rev rather than a branch, since they carry consensus code.
 # Each rev is also tagged in its repo (blake2b-hardfork-0.32-v1, blake2b-extended-headers-v2) so a
 # force-push cannot orphan it and break every clean build, including the Docker image.
-# bdk_wallet and bdk_electrum need no fork; they inherit the fix through `bitcoin`.
+# bdk_wallet and bdk_electrum need no fork; they inherit the header fix through `bitcoin`.
 [patch.crates-io]
 bitcoin = { git = "https://github.com/privkeyio/rust-bitcoin", rev = "e9aa336977e334f29fbe440a0dc0d21fa739fbf6" }
 electrum-client = { git = "https://github.com/privkeyio/rust-electrum-client", rev = "e2c8c06315c0aba42e5914ab51ac8d941ecdda9f" }
-# phonenumber needs postcard's std serialization, not embedded heapless atomics.
+# phonenumber enables postcard's default `heapless-cas` feature, which pulls in the
+# unmaintained atomic-polyfill crate (RUSTSEC-2023-0089). The vendored copy only
+# changes that default; see vendor/postcard/CANARY-PATCH.md.
 postcard = { path = "vendor/postcard" }

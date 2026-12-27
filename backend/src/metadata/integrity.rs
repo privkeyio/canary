@@ -1,8 +1,10 @@
+//! Database health and integrity: pool statistics, `SQLite` and foreign key checks,
+//! orphan and duplicate detection, the startup checks and the audited admin cleanup.
+
 use super::pool::MetadataDb;
 use anyhow::Result;
 use bdk_wallet::rusqlite::params;
 use serde_json::json;
-use tokio::task::spawn_blocking;
 
 /// Pool health statistics
 #[derive(Debug)]
@@ -12,7 +14,7 @@ pub struct PoolHealthReport {
     pub max_connections: u32,
 }
 
-/// A foreign key violation found by PRAGMA foreign_key_check.
+/// A foreign key violation found by PRAGMA `foreign_key_check`.
 /// `rowid` is Option because WITHOUT ROWID tables return NULL.
 #[derive(Debug)]
 pub struct ForeignKeyViolation {
@@ -71,12 +73,10 @@ impl MetadataDb {
         }
     }
 
-    /// Returns the latest migration filename prefix (e.g. "025_add_something")
+    /// Returns the latest migration filename prefix (e.g. "`025_add_something`")
     /// via lexicographic MAX. Works correctly as long as prefixes are zero-padded.
     pub async fn get_schema_version(&self) -> Result<String> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<String> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let version: String = conn.query_row(
                 "SELECT COALESCE(MAX(version), 'unknown') FROM schema_migrations",
                 [],
@@ -84,28 +84,24 @@ impl MetadataDb {
             )?;
             Ok(version)
         })
-        .await?
+        .await
     }
 
-    /// Uses PRAGMA quick_check (faster than integrity_check, skips some B-tree
+    /// Uses PRAGMA `quick_check` (faster than `integrity_check`, skips some B-tree
     /// page content verification). Suitable for routine health checks.
     pub async fn check_sqlite_integrity(&self) -> Result<Vec<String>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<String>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare("PRAGMA quick_check")?;
             let results: Vec<String> = stmt
                 .query_map([], |row| row.get(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(results)
         })
-        .await?
+        .await
     }
 
     pub async fn check_foreign_keys(&self) -> Result<Vec<ForeignKeyViolation>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<ForeignKeyViolation>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
             let violations: Vec<ForeignKeyViolation> = stmt
                 .query_map([], |row| {
@@ -118,7 +114,7 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(violations)
         })
-        .await?
+        .await
     }
 
     // ============================
@@ -126,9 +122,7 @@ impl MetadataDb {
     // ============================
 
     pub async fn find_orphaned_contacts(&self) -> Result<Vec<OrphanedRecord>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<OrphanedRecord>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 // Soft-deleted wallets are treated as absent for cleanup purposes
                 // even though their wallet rows remain in the database.
@@ -145,13 +139,11 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(records)
         })
-        .await?
+        .await
     }
 
     pub async fn find_orphaned_notification_methods(&self) -> Result<Vec<OrphanedRecord>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<OrphanedRecord>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT cnm.id, cnm.contact_id FROM contact_notification_methods cnm
                  WHERE NOT EXISTS (
@@ -172,13 +164,11 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(records)
         })
-        .await?
+        .await
     }
 
     pub async fn find_orphaned_notification_logs(&self) -> Result<Vec<OrphanedRecord>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<OrphanedRecord>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 // If both parents are missing, method_id gets priority in diagnostics;
                 // cleanup deletes missing-method logs first to preserve that priority in counts.
@@ -228,13 +218,11 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(records)
         })
-        .await?
+        .await
     }
 
     pub async fn find_orphaned_transactions(&self) -> Result<Vec<OrphanedRecord>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<OrphanedRecord>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             // transactions table uses composite PK (txid, wallet_checksum)
             let mut stmt = conn.prepare(
                 "SELECT t.txid || ':' || t.wallet_checksum, t.wallet_checksum FROM transactions t
@@ -250,13 +238,11 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(records)
         })
-        .await?
+        .await
     }
 
     pub async fn find_orphaned_balance_alerts(&self) -> Result<Vec<OrphanedRecord>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<OrphanedRecord>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT ba.id, ba.wallet_checksum FROM balance_alerts ba
                  WHERE NOT EXISTS (SELECT 1 FROM wallets w WHERE w.checksum = ba.wallet_checksum AND w.status != 'deleted')",
@@ -271,7 +257,7 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(records)
         })
-        .await?
+        .await
     }
 
     /// Safety net: this FK has ON DELETE CASCADE so orphans shouldn't exist under
@@ -280,9 +266,7 @@ impl MetadataDb {
     pub async fn find_orphaned_balance_alert_notification_logs(
         &self,
     ) -> Result<Vec<OrphanedRecord>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<OrphanedRecord>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT banl.id, banl.balance_alert_id FROM balance_alert_notification_logs banl
                  WHERE NOT EXISTS (SELECT 1 FROM balance_alerts ba WHERE ba.id = banl.balance_alert_id)",
@@ -297,7 +281,7 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(records)
         })
-        .await?
+        .await
     }
 
     // ============================
@@ -305,9 +289,7 @@ impl MetadataDb {
     // ============================
 
     pub async fn find_duplicate_notification_methods(&self) -> Result<Vec<DuplicateRecord>> {
-        let pool = self.pool.clone();
-        spawn_blocking(move || -> Result<Vec<DuplicateRecord>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT contact_id || ':' || provider_type || ':' || notification_target AS key, COUNT(*) AS cnt
                  FROM contact_notification_methods
@@ -318,13 +300,13 @@ impl MetadataDb {
                 .query_map([], |row| {
                     Ok(DuplicateRecord {
                         key: row.get(0)?,
-                        count: row.get::<_, i64>(1)? as usize,
+                        count: row.get(1)?,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(records)
         })
-        .await?
+        .await
     }
 
     // ============================
@@ -423,10 +405,8 @@ impl MetadataDb {
     /// Rows attached to soft-deleted wallets are treated as orphaned so cleanup
     /// does not retain data for wallets the user deleted.
     pub async fn run_cleanup(&self, actor_user_id: &str) -> Result<CleanupCounts> {
-        let pool = self.pool.clone();
         let actor_user_id = actor_user_id.to_string();
-        spawn_blocking(move || -> Result<CleanupCounts> {
-            let mut conn = pool.get()?;
+        self.with_conn(move |conn| {
             let tx = conn.transaction()?;
 
             // Phase 1a: Delete notification_logs with missing methods.
@@ -547,7 +527,7 @@ impl MetadataDb {
 
             Ok(counts)
         })
-        .await?
+        .await
     }
 }
 
@@ -558,7 +538,7 @@ mod tests {
     use bdk_wallet::rusqlite::Connection;
     use r2d2::{CustomizeConnection, Pool};
     use r2d2_sqlite::SqliteConnectionManager;
-    use tempfile::{tempdir, TempDir};
+    use tempfile::{TempDir, tempdir};
 
     #[derive(Debug)]
     struct TestSqliteConnectionInitializer;
@@ -571,7 +551,7 @@ mod tests {
         }
     }
 
-    async fn create_test_db() -> (MetadataDb, TempDir) {
+    fn create_test_db() -> (MetadataDb, TempDir) {
         let temp_dir = tempdir().unwrap();
         let db_path = temp_dir.path().join("metadata.sqlite");
         let db_path = db_path.to_str().unwrap();
@@ -591,6 +571,7 @@ mod tests {
         (
             MetadataDb {
                 pool: std::sync::Arc::new(pool),
+                sync_interval_overrides: crate::config::SyncIntervalOverrides::default(),
             },
             temp_dir,
         )
@@ -610,7 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_writes_admin_audit_log_with_counts() {
-        let (db, _temp_dir) = create_test_db().await;
+        let (db, _temp_dir) = create_test_db();
 
         insert_orphaned_contact(&db);
 
@@ -642,7 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_writes_admin_audit_log_for_noop() {
-        let (db, _temp_dir) = create_test_db().await;
+        let (db, _temp_dir) = create_test_db();
 
         let counts = db.run_cleanup("admin-user-id").await.unwrap();
 
@@ -667,7 +648,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_rolls_back_when_audit_insert_fails() {
-        let (db, _temp_dir) = create_test_db().await;
+        let (db, _temp_dir) = create_test_db();
         insert_orphaned_contact(&db);
 
         {

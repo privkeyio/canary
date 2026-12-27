@@ -37,11 +37,17 @@ START9_BASE_REPO="Start9-Community/canary-startos"
 START9_HEAD_REPO="schjonhaug/canary-startos"
 START9_BASE_REMOTE="start9"
 START9_HOST="${START9_HOST:-}"
+# Start9's package CI builds with Node 22; newer npm resolves the #next git
+# dependencies differently and breaks `npm ci` and the ncc bundle.
+START9_NODE_MAJOR="${START9_NODE_MAJOR:-22}"
+START9_NODE_BIN=""
+# Set START9_INSECURE_TLS=1 when start-cli cannot verify the StartOS server's
+# local certificate (for example an Ed25519 leaf on a client that rejects it).
+START9_INSECURE_TLS="${START9_INSECURE_TLS:-}"
 START9_RELEASE_NOTE_LOCALES=(en_US es_ES de_DE pl_PL fr_FR)
 MYNODE_REPO="$REPOS_DIR/mynode"
 MYNODE_CANARY_APP_DIR="$MYNODE_REPO/rootfs/standard/usr/share/mynode_apps/canary"
 MYNODE_HOST="${MYNODE_HOST:-mynode.local}"
-MYNODE_PACKAGE_PATH=""
 UMBREL_RELEASE_BRANCH=""
 START9_RELEASE_BRANCH=""
 MYNODE_RELEASE_BRANCH=""
@@ -1138,7 +1144,6 @@ ensure_node_auth_playwright() {
     (
         cd "$playwright_dir"
         npm ci
-        npx playwright install chromium
     )
 }
 
@@ -1188,6 +1193,7 @@ run_node_browser_auth_gate() {
     CANARY_UMBREL_DASHBOARD_PASSWORD="$dashboard_password" \
     CANARY_NODE_AUTH_RESULT_FILE="$result_file" \
     START9_HOST="$start9_host" \
+    START9_INSECURE_TLS="$START9_INSECURE_TLS" \
     CANARY_UMBREL_PUBLIC_HOST="$(host_from_ssh_target "$UMBREL_HOST")" \
     CANARY_UMBREL_SSH_TARGET="$UMBREL_HOST" \
     MYNODE_HOST="$MYNODE_HOST" \
@@ -1785,6 +1791,48 @@ start9_config_url_from_file() {
     ' "$config_file"
 }
 
+# start-cli against the StartOS server, honoring START9_INSECURE_TLS.
+start9_cli() {
+    if [[ "$START9_INSECURE_TLS" == 1 ]]; then
+        start-cli --insecure "$@"
+    else
+        start-cli "$@"
+    fi
+}
+
+# Pick a Node matching Start9's CI for canary-startos builds. Falls back to a
+# Homebrew node@<major> keg when the default node is a different major.
+ensure_start9_node() {
+    local major candidate=""
+    major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)
+    if [[ "$major" == "$START9_NODE_MAJOR" ]]; then
+        START9_NODE_BIN=""
+        return 0
+    fi
+
+    if command -v brew >/dev/null 2>&1; then
+        candidate="$(brew --prefix "node@$START9_NODE_MAJOR" 2>/dev/null || true)/bin"
+    fi
+    if [[ -x "$candidate/node" ]]; then
+        START9_NODE_BIN="$candidate"
+        print_info "Using Node $("$candidate/node" -v) for canary-startos (Start9 CI uses Node $START9_NODE_MAJOR)"
+        return 0
+    fi
+
+    print_error "canary-startos builds need Node $START9_NODE_MAJOR to match Start9 CI (found ${major:-none})"
+    print_info "Install it with: brew install node@$START9_NODE_MAJOR"
+    exit 1
+}
+
+# Run a command with the Node selected by ensure_start9_node first on PATH.
+with_start9_node() {
+    if [[ -n "$START9_NODE_BIN" ]]; then
+        PATH="$START9_NODE_BIN:$PATH" "$@"
+    else
+        "$@"
+    fi
+}
+
 start9_config_url() {
     if [[ -n "$START9_HOST" ]]; then
         if [[ "$START9_HOST" == http://* ]] || [[ "$START9_HOST" == https://* ]]; then
@@ -2337,6 +2385,9 @@ check_prerequisites() {
         # Check start-cli (required for Start9 0.4.0)
         if command -v start-cli &> /dev/null; then
             print_success "start-cli installed"
+            if [[ "$START9_INSECURE_TLS" == 1 ]]; then
+                print_warning "START9_INSECURE_TLS=1: start-cli will skip TLS verification for the StartOS server; use only on a trusted LAN"
+            fi
         else
             print_error "start-cli not found (required for Start9 0.4.0 builds)"
             print_info "Download from: https://github.com/Start9Labs/start-os/releases"
@@ -2369,10 +2420,10 @@ check_prerequisites() {
             failed=true
         fi
 
-        if command -v mynode-sdk &> /dev/null; then
-            print_success "mynode-sdk installed"
+        if command -v python3 &> /dev/null; then
+            print_success "python3 installed (for myNode app_sdk/create.py check)"
         else
-            print_error "mynode-sdk not found (install: pip3 install mynodesdk)"
+            print_error "python3 not found (required for myNode app_sdk/create.py check)"
             failed=true
         fi
 
@@ -2549,7 +2600,9 @@ phase_version_bump() {
         frontend/pnpm-lock.yaml \
         screenshots/screenshot-{00,01,02,03,04,05}.png \
         screenshots/umbrel/{1,2,3}.jpg
-    git commit -m "Bump version to $NEW_VERSION [skip ci]"
+    # No [skip ci]: the bump reaches master through a PR whose required checks
+    # must run on this commit before it can merge.
+    git commit -m "Bump version to $NEW_VERSION"
     print_success "Committed version bump locally"
 
     print_info "Running the complete local upgrade and browser-authentication gate..."
@@ -2846,25 +2899,26 @@ phase_start9_build() {
 
     prepare_start9_repo
     ensure_start9_packaging_workspace
+    ensure_start9_node
     cd "$CANARY_STARTOS_REPO"
 
     # The SDK clean target removes node_modules, but Makefile includes the SDK
     # makefile while parsing. Install once so clean can load its target, then
     # reinstall from the committed lockfile for the build.
     print_info "Preparing npm dependencies for cleanup..."
-    npm ci
+    with_start9_node npm ci
 
     # Clean previous build artifacts (including node_modules)
     print_info "Cleaning previous build artifacts..."
-    make clean
+    with_start9_node make clean
 
     print_info "Installing npm dependencies for the build..."
-    npm ci
+    with_start9_node npm ci
     print_success "npm dependencies installed"
 
     # Build s9pk for Start9's configured architectures
     print_info "Building s9pk package (this takes a while)..."
-    make
+    with_start9_node make
 
     local package_count
     package_count=$(find . -maxdepth 1 -name '*.s9pk' | wc -l | tr -d ' ')
@@ -2923,8 +2977,8 @@ phase_start9_testing() {
             fi
             print_info "Installing to StartOS via CLI..."
             local selected_package
-            selected_package="$(start-cli -H "$start9_url" s9pk select ./*.s9pk)"
-            start-cli -H "$start9_url" package install -s "$selected_package"
+            selected_package="$(start9_cli -H "$start9_url" s9pk select ./*.s9pk)"
+            start9_cli -H "$start9_url" package install -s "$selected_package"
             print_success "Package installed to StartOS"
         fi
     else
@@ -3675,20 +3729,45 @@ phase_mynode_build() {
     local tag="v$NEW_VERSION"
 
     if [[ "$DRY_RUN" == true ]]; then
-        print_warning "[DRY RUN] Would update myNode Canary app to $tag and build canary.tar.gz from a temporary staging directory"
+        print_warning "[DRY RUN] Would pin myNode Canary to $tag in canary.json and run myNode's app checks"
         return
     fi
 
     prepare_mynode_repo
     cd "$MYNODE_REPO"
 
-    print_info "Updating myNode package version to $tag..."
-    sed -i '' "s|\"latest_version\": \"v[^\"]*\"|\"latest_version\": \"$tag\"|" "$MYNODE_CANARY_APP_DIR/canary.json"
-    sed -i '' "s|VERSION=\"\${VERSION:-v[^\"]*}\"|VERSION=\"\${VERSION:-$tag}\"|" "$MYNODE_CANARY_APP_DIR/scripts/install_canary.sh"
-    sed -i '' "s|echo v[0-9][^)}]*|echo $tag|" "$MYNODE_CANARY_APP_DIR/scripts/pre_canary.sh"
-    sed -i '' "s|image: .*canary-backend.*|image: $BACKEND_IMAGE:$tag|" "$MYNODE_CANARY_APP_DIR/app_data/docker-compose.yml"
-    sed -i '' "s|image: .*canary-frontend.*|image: $FRONTEND_IMAGE:$tag|" "$MYNODE_CANARY_APP_DIR/app_data/docker-compose.yml"
-    print_success "Updated myNode version references"
+    # myNode pins the multi-arch index digests in canary.json; install_canary.sh
+    # reads them from the environment and refuses a tag that doesn't match. Keep
+    # the literal tag in each pin so a stale digest fails loudly after a bump.
+    local backend_digest frontend_digest
+    backend_digest="$(release_candidate_value backend_digest)"
+    frontend_digest="$(release_candidate_value frontend_digest)"
+    if [[ "$backend_digest" != sha256:* || "$frontend_digest" != sha256:* ]]; then
+        print_error "Release candidate image digests are missing; rerun Phase 2"
+        exit 1
+    fi
+
+    print_info "Pinning myNode Canary to $tag in canary.json..."
+    local app_json="$MYNODE_CANARY_APP_DIR/canary.json"
+    # Line edits keep myNode's hand formatting; jq only verifies the result.
+    sed -i '' \
+        -e "s|\"latest_version\": \"v[^\"]*\"|\"latest_version\": \"$tag\"|" \
+        -e "s|\"BACKEND_IMAGE_DIGEST\": \"[^\"]*\"|\"BACKEND_IMAGE_DIGEST\": \"$tag $backend_digest\"|" \
+        -e "s|\"FRONTEND_IMAGE_DIGEST\": \"[^\"]*\"|\"FRONTEND_IMAGE_DIGEST\": \"$tag $frontend_digest\"|" \
+        "$app_json"
+    if ! jq -e \
+        --arg tag "$tag" \
+        --arg backend "$tag $backend_digest" \
+        --arg frontend "$tag $frontend_digest" \
+        '.latest_version == $tag
+         and .install_env_vars.BACKEND_IMAGE_DIGEST == $backend
+         and .install_env_vars.FRONTEND_IMAGE_DIGEST == $frontend' \
+        "$app_json" >/dev/null; then
+        print_error "canary.json does not have the expected $tag version and image pins"
+        print_info "myNode's app format may have changed; update $app_json by hand and rerun from Phase 8"
+        exit 1
+    fi
+    print_success "Pinned latest_version and image digests in canary.json"
 
     print_info "Refreshing myNode Marketplace screenshots from the approved Canary release set..."
     local source_index target_index
@@ -3706,30 +3785,15 @@ phase_mynode_build() {
         "$MYNODE_RELEASE_BRANCH" \
         "Update Canary to v$NEW_VERSION" \
         rootfs/standard/usr/share/mynode_apps/canary/canary.json \
-        rootfs/standard/usr/share/mynode_apps/canary/app_data/docker-compose.yml \
-        rootfs/standard/usr/share/mynode_apps/canary/scripts/install_canary.sh \
-        rootfs/standard/usr/share/mynode_apps/canary/scripts/uninstall_canary.sh \
-        rootfs/standard/usr/share/mynode_apps/canary/scripts/pre_canary.sh \
         rootfs/standard/usr/share/mynode_apps/canary/screenshots/
 
-    local build_dir="/tmp/canary-mynode-release-$NEW_VERSION"
-    MYNODE_PACKAGE_PATH="$build_dir/canary/dist/canary.tar.gz"
-
-    print_info "Preparing temporary myNode build directory: $build_dir"
-    rm -rf "$build_dir"
-    mkdir -p "$build_dir"
-    cp -R "$MYNODE_CANARY_APP_DIR" "$build_dir/canary"
-
-    print_info "Building myNode package from temporary directory..."
-    (cd "$build_dir" && mynode-sdk build canary)
-
-    if [[ ! -f "$MYNODE_PACKAGE_PATH" ]]; then
-        print_error "myNode package was not created at $MYNODE_PACKAGE_PATH"
-        exit 1
-    fi
-
-    local pkg_size=$(du -h "$MYNODE_PACKAGE_PATH" | cut -f1)
-    print_success "Built $MYNODE_PACKAGE_PATH ($pkg_size)"
+    # The mynode-sdk package tooling is archived; myNode's own app SDK and pin
+    # checker now validate marketplace apps.
+    print_info "Checking the myNode Canary app with app_sdk/create.py..."
+    (cd "$MYNODE_REPO" && python3 app_sdk/create.py check canary)
+    print_info "Checking myNode Canary image pins against Docker Hub..."
+    (cd "$MYNODE_REPO" && scripts/print_app_download_hashes.sh --check canary)
+    print_success "myNode app checks passed"
 }
 
 # Phase 9: myNode Testing
@@ -3769,9 +3833,6 @@ phase_mynode_testing() {
     fi
 
     print_info "Testing instructions:"
-    if [[ -z "$MYNODE_PACKAGE_PATH" ]]; then
-        MYNODE_PACKAGE_PATH="/tmp/canary-mynode-release-$NEW_VERSION/canary/dist/canary.tar.gz"
-    fi
     echo "  1. Open: http://$MYNODE_HOST/marketplace"
     echo "  2. Open Canary from the Marketplace"
     echo "  3. Install Canary, or Reinstall if it is already installed"
@@ -3781,8 +3842,6 @@ phase_mynode_testing() {
     echo "  7. Open Canary from myNode"
     echo "  8. Smoke-test the release-specific user flow for v$NEW_VERSION"
     echo "  9. Restart Canary and confirm the app still starts cleanly"
-    echo ""
-    echo "  Built tarball for packaging sanity check: $MYNODE_PACKAGE_PATH"
     echo ""
 
     if ! confirm "Did myNode testing pass successfully?"; then
@@ -3822,10 +3881,10 @@ phase_mynode_pr() {
     local body_file pr_url test_plan
     body_file=$(mktemp)
     if [[ "$SKIP_MYNODE_TEST" == true ]]; then
-        test_plan="- [x] Built with \`mynode-sdk build canary\`
+        test_plan="- [x] Passed \`app_sdk/create.py check canary\` and \`scripts/print_app_download_hashes.sh --check canary\`
 - [ ] Not upgrade-tested on a live myNode for v$NEW_VERSION (released with --skip-mynode-test)"
     else
-        test_plan="- [x] Built with \`mynode-sdk build canary\`
+        test_plan="- [x] Passed \`app_sdk/create.py check canary\` and \`scripts/print_app_download_hashes.sh --check canary\`
 - [x] Upgraded a local myNode installation from its previously published Canary package directly to v$NEW_VERSION
 - [x] Verified both wallets, contacts, destinations, settings, and notification history were preserved
 - [x] Verified the exact release image digests, database integrity, and restart without duplicate delivery"

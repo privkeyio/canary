@@ -1,3 +1,6 @@
+//! Minimal Stripe REST client: customers, checkout and billing portal sessions,
+//! products and prices, subscriptions, and webhook signature verification.
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -16,6 +19,8 @@ pub struct Subscription {
     pub id: Option<String>,
     pub customer: Option<String>,
     pub status: Option<String>,
+    /// When the subscription was created, as a Unix timestamp.
+    pub created: Option<i64>,
     pub trial_start: Option<i64>,
     pub trial_end: Option<i64>,
     pub current_period_start: Option<i64>,
@@ -101,6 +106,9 @@ pub struct Event {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventData {
     pub object: Option<serde_json::Value>, // We'll handle this generically
+    /// For `*.updated` events, the fields of `object` that changed, holding
+    /// their values from before the change.
+    pub previous_attributes: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,10 +117,18 @@ pub struct StripeClientService {
     secret_key: String,
 }
 
+/// How long one Stripe API request may take. Webhook handling calls Stripe
+/// while it holds a claim on the event, so a request that never returns
+/// would keep Stripe's retries of that event waiting.
+const STRIPE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl StripeClientService {
     pub fn new(secret_key: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(STRIPE_REQUEST_TIMEOUT)
+                .build()
+                .expect("invariant: a client with only a timeout set always builds"),
             secret_key,
         }
     }
@@ -140,7 +156,7 @@ impl StripeClientService {
         }
 
         for (key, value) in metadata {
-            form_data.push((format!("metadata[{}]", key), value));
+            form_data.push((format!("metadata[{key}]"), value));
         }
 
         let response = self
@@ -180,12 +196,9 @@ impl StripeClientService {
 
         for (key, value) in metadata.clone() {
             // Add metadata to subscription
-            form_data.push((
-                format!("subscription_data[metadata][{}]", key),
-                value.clone(),
-            ));
+            form_data.push((format!("subscription_data[metadata][{key}]"), value.clone()));
             // Also add metadata to checkout session itself for retrieval
-            form_data.push((format!("metadata[{}]", key), value));
+            form_data.push((format!("metadata[{key}]"), value));
         }
 
         // Note: Upsells are now configured directly in Stripe Dashboard on the price,
@@ -204,8 +217,7 @@ impl StripeClientService {
             let error_text = response.text().await?;
             tracing::error!("❌ Stripe checkout session creation failed");
             return Err(anyhow::anyhow!(
-                "Stripe checkout session creation failed: {}",
-                error_text
+                "Stripe checkout session creation failed: {error_text}"
             ));
         }
 
@@ -246,10 +258,11 @@ impl StripeClientService {
         if !query_params.is_empty() {
             let query_string = query_params
                 .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
+                .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join("&");
-            url.push_str(&format!("?{}", query_string));
+            url.push('?');
+            url.push_str(&query_string);
         }
 
         let response = self
@@ -260,11 +273,7 @@ impl StripeClientService {
         if !response.status().is_success() {
             let status = response.status();
             let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Stripe API error ({}): {}",
-                status,
-                error_text
-            ));
+            return Err(anyhow::anyhow!("Stripe API error ({status}): {error_text}"));
         }
 
         let products: ProductList = response.json().await?;
@@ -288,10 +297,11 @@ impl StripeClientService {
         if !query_params.is_empty() {
             let query_string = query_params
                 .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
+                .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join("&");
-            url.push_str(&format!("?{}", query_string));
+            url.push('?');
+            url.push_str(&query_string);
         }
 
         let response = self
@@ -303,8 +313,7 @@ impl StripeClientService {
         Ok(prices)
     }
 
-    pub async fn parse_webhook_event(
-        &self,
+    pub fn parse_webhook_event(
         payload: &str,
         signature: &str,
         webhook_secret: &str,
@@ -341,14 +350,14 @@ impl StripeClientService {
         }
 
         // Create expected signature
-        let signed_payload = format!("{}.{}", timestamp, payload);
+        let signed_payload = format!("{timestamp}.{payload}");
         let signature_valid = {
             use hmac::{Hmac, KeyInit, Mac};
             use sha2::Sha256;
             type HmacSha256 = Hmac<Sha256>;
 
             let mut mac = HmacSha256::new_from_slice(webhook_secret.as_bytes())
-                .map_err(|e| anyhow::anyhow!("Invalid webhook secret: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("Invalid webhook secret: {e}"))?;
             mac.update(signed_payload.as_bytes());
             signatures.iter().any(|signature| {
                 hex::decode(signature)
@@ -365,16 +374,13 @@ impl StripeClientService {
 
         // Parse the event directly as JSON (2025 API format)
         let event: Event = serde_json::from_str(payload)
-            .map_err(|e| anyhow::anyhow!("Failed to parse webhook event: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to parse webhook event: {e}"))?;
 
         Ok(event)
     }
 
     pub async fn list_subscriptions(&self, customer_id: &str) -> Result<SubscriptionList> {
-        let url = format!(
-            "https://api.stripe.com/v1/subscriptions?customer={}",
-            customer_id
-        );
+        let url = format!("https://api.stripe.com/v1/subscriptions?customer={customer_id}");
 
         let response = self
             .add_stripe_headers(self.client.get(&url))
@@ -385,8 +391,7 @@ impl StripeClientService {
             let error_text = response.text().await?;
             tracing::error!("❌ Stripe list subscriptions failed");
             return Err(anyhow::anyhow!(
-                "Stripe list subscriptions failed: {}",
-                error_text
+                "Stripe list subscriptions failed: {error_text}"
             ));
         }
 
@@ -395,14 +400,14 @@ impl StripeClientService {
     }
 
     pub async fn cancel_subscription(&self, subscription_id: &str) -> Result<Subscription> {
-        let url = format!(
-            "https://api.stripe.com/v1/subscriptions/{}",
-            subscription_id
-        );
+        let url = format!("https://api.stripe.com/v1/subscriptions/{subscription_id}");
 
-        // Cancel immediately (no form data needed for DELETE)
+        // Cancel immediately (no form data needed for DELETE). A retried
+        // webhook cancels the same subscription again, so the key lets
+        // Stripe answer the repeat with the first result.
         let response = self
             .add_stripe_headers(self.client.delete(&url))
+            .header("Idempotency-Key", format!("cancel-{subscription_id}"))
             .send()
             .await?;
 
@@ -410,8 +415,7 @@ impl StripeClientService {
             let error_text = response.text().await?;
             tracing::error!("❌ Stripe cancel subscription failed");
             return Err(anyhow::anyhow!(
-                "Stripe cancel subscription failed: {}",
-                error_text
+                "Stripe cancel subscription failed: {error_text}"
             ));
         }
 
@@ -461,7 +465,7 @@ impl StripeClientService {
 
         // Add metadata
         for (key, value) in metadata {
-            form_data.push((format!("metadata[{}]", key), value));
+            form_data.push((format!("metadata[{key}]"), value));
         }
 
         let response = self
@@ -474,8 +478,7 @@ impl StripeClientService {
             let error_text = response.text().await?;
             tracing::error!("❌ Stripe create subscription failed");
             return Err(anyhow::anyhow!(
-                "Stripe create subscription failed: {}",
-                error_text
+                "Stripe create subscription failed: {error_text}"
             ));
         }
 
@@ -484,7 +487,7 @@ impl StripeClientService {
     }
 
     pub async fn get_checkout_session(&self, session_id: &str) -> Result<CheckoutSession> {
-        let url = format!("https://api.stripe.com/v1/checkout/sessions/{}", session_id);
+        let url = format!("https://api.stripe.com/v1/checkout/sessions/{session_id}");
 
         // Add expand parameter to get more details about the session
         let response = self
@@ -503,8 +506,7 @@ impl StripeClientService {
 
             tracing::error!("❌ Stripe get checkout session failed");
             return Err(anyhow::anyhow!(
-                "Stripe get checkout session failed: {}",
-                error_text
+                "Stripe get checkout session failed: {error_text}"
             ));
         }
 

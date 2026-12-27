@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 const ALERT_FAILURE_THRESHOLD: u32 = 3;
 
 /// Duration after which failure counter resets if no new failures occur (1 hour)
-const FAILURE_RESET_DURATION: Duration = Duration::from_secs(3600);
+const FAILURE_RESET_DURATION: Duration = Duration::from_hours(1);
 
 /// Categories of notification provider errors for actionable admin alerts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +146,6 @@ impl fmt::Display for ProviderErrorCategory {
 /// - Failure counter resets after `FAILURE_RESET_DURATION` of inactivity
 pub struct NotificationFailureTracker {
     /// Provider identifier for logging/display
-    #[allow(dead_code)]
     provider_name: String,
     /// Counter for consecutive failures
     consecutive_failures: AtomicU32,
@@ -171,7 +170,6 @@ impl NotificationFailureTracker {
     }
 
     /// Get the provider name.
-    #[allow(dead_code)]
     pub fn provider_name(&self) -> &str {
         &self.provider_name
     }
@@ -205,13 +203,14 @@ impl NotificationFailureTracker {
         let failures = self.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Update last error and timestamp
-        *self.last_error.write().await = error_msg.map(|s| s.to_string());
+        *self.last_error.write().await = error_msg.map(std::string::ToString::to_string);
         *self.last_failure_time.write().await = Some(Instant::now());
 
         // Categorize the error
-        let category = error_msg
-            .map(ProviderErrorCategory::from_error)
-            .unwrap_or(ProviderErrorCategory::Unknown);
+        let category = error_msg.map_or(
+            ProviderErrorCategory::Unknown,
+            ProviderErrorCategory::from_error,
+        );
 
         // Determine if we should alert
         let should_alert =
@@ -241,13 +240,11 @@ impl NotificationFailureTracker {
     }
 
     /// Get the last error message.
-    #[allow(dead_code)]
     pub async fn last_error(&self) -> Option<String> {
         self.last_error.read().await.clone()
     }
 
     /// Get the current consecutive failure count.
-    #[allow(dead_code)]
     pub fn get_consecutive_failures(&self) -> u32 {
         self.consecutive_failures.load(Ordering::SeqCst)
     }
@@ -301,15 +298,21 @@ mod tests {
 
     #[test]
     fn test_suggested_actions() {
-        assert!(ProviderErrorCategory::Authentication
-            .suggested_action()
-            .contains("credentials"));
-        assert!(ProviderErrorCategory::InsufficientFunds
-            .suggested_action()
-            .contains("funds"));
-        assert!(ProviderErrorCategory::RateLimit
-            .suggested_action()
-            .contains("frequency"));
+        assert!(
+            ProviderErrorCategory::Authentication
+                .suggested_action()
+                .contains("credentials")
+        );
+        assert!(
+            ProviderErrorCategory::InsufficientFunds
+                .suggested_action()
+                .contains("funds")
+        );
+        assert!(
+            ProviderErrorCategory::RateLimit
+                .suggested_action()
+                .contains("frequency")
+        );
     }
 
     #[tokio::test]

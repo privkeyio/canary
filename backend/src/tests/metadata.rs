@@ -2,7 +2,8 @@ use crate::config::{AppConfig, NetworkConfig, OperatingMode};
 use crate::metadata::{
     BalanceAlertType, BtcPayEventApplyResult, BtcPaySubscriptionEventParams,
     ContactNotificationSettings, CreateBalanceAlertInput, EventType, Language, MetadataDb,
-    NotificationContentFields, ProviderType, SubscriptionUpdateParams, TransactionInsert,
+    NotificationContentFields, NotificationDeliveryStatus, ProviderType, SubscriptionStatus,
+    SubscriptionUpdateParams, TransactionInsert, TransactionStatus, WalletStatus, WalletType,
 };
 use tempfile::tempdir;
 
@@ -208,10 +209,12 @@ async fn test_update_contact_preserves_matching_notification_method_ids() {
     );
     assert!(!updated_email_method.is_enabled);
     assert_eq!(updated_email_method.content_fields, partial_fields);
-    assert!(!updated_contact
-        .notification_methods
-        .iter()
-        .any(|method| method.notification_target == "canary-alice"));
+    assert!(
+        !updated_contact
+            .notification_methods
+            .iter()
+            .any(|method| method.notification_target == "canary-alice")
+    );
 
     let conn = bdk_wallet::rusqlite::Connection::open(temp_dir.path().join("test.db")).unwrap();
     let (legacy_level, legacy_contact_balance): (String, i64) = conn
@@ -301,12 +304,16 @@ async fn test_legacy_wallet_level_balance_alerts_remain_active_and_manageable() 
         .await
         .unwrap();
     assert_eq!(active_alerts.len(), 2);
-    assert!(active_alerts
-        .iter()
-        .any(|alert| alert.id == legacy_alert.id));
-    assert!(active_alerts
-        .iter()
-        .any(|alert| alert.id == contact_alert.id));
+    assert!(
+        active_alerts
+            .iter()
+            .any(|alert| alert.id == legacy_alert.id)
+    );
+    assert!(
+        active_alerts
+            .iter()
+            .any(|alert| alert.id == contact_alert.id)
+    );
 }
 
 #[tokio::test]
@@ -329,7 +336,7 @@ async fn test_wallet_status_accepts_failed_and_rejects_invalid_statuses() {
         .await
         .unwrap();
 
-    db.update_wallet_status(&wallet_checksum, "failed")
+    db.update_wallet_status(&wallet_checksum, WalletStatus::Failed)
         .await
         .expect("failed should be an accepted wallet status");
 
@@ -338,9 +345,12 @@ async fn test_wallet_status_accepts_failed_and_rejects_invalid_statuses() {
         .await
         .unwrap()
         .expect("wallet should exist");
-    assert_eq!(wallet.status, "failed");
+    assert_eq!(wallet.status, WalletStatus::Failed);
 
-    let invalid_result = db.update_wallet_status(&wallet_checksum, "retrying").await;
+    let invalid_result = db.pool.get().unwrap().execute(
+        "UPDATE wallets SET status = 'retrying' WHERE checksum = ?1",
+        [&wallet_checksum],
+    );
     assert!(
         invalid_result.is_err(),
         "invalid wallet statuses should still be rejected"
@@ -376,10 +386,10 @@ async fn test_failed_wallets_do_not_count_toward_wallet_limit() {
         .await
         .unwrap();
 
-    db.update_wallet_status(&ready_wallet_checksum, "ready")
+    db.update_wallet_status(&ready_wallet_checksum, WalletStatus::Ready)
         .await
         .unwrap();
-    db.update_wallet_status(&failed_wallet_checksum, "failed")
+    db.update_wallet_status(&failed_wallet_checksum, WalletStatus::Failed)
         .await
         .unwrap();
     db.mark_wallet_as_deleted(&deleted_wallet_checksum)
@@ -413,7 +423,7 @@ async fn test_failed_wallets_do_not_consume_active_limit_slots() {
         .insert_wallet("Failed Wallet", "descriptor_failed_active_count", &user_id)
         .await
         .unwrap();
-    db.update_wallet_status(&failed_wallet_checksum, "failed")
+    db.update_wallet_status(&failed_wallet_checksum, WalletStatus::Failed)
         .await
         .unwrap();
 
@@ -423,7 +433,7 @@ async fn test_failed_wallets_do_not_consume_active_limit_slots() {
         .insert_wallet("Ready Wallet", "descriptor_ready_active_count", &user_id)
         .await
         .unwrap();
-    db.update_wallet_status(&ready_wallet_checksum, "ready")
+    db.update_wallet_status(&ready_wallet_checksum, WalletStatus::Ready)
         .await
         .unwrap();
 
@@ -437,7 +447,7 @@ async fn test_failed_wallets_do_not_consume_active_limit_slots() {
     let mut non_failed_wallet_count = 0;
     for wallet in &wallets {
         let (should_be_active, _) = crate::subscription::wallet_active_limit_decision(
-            &wallet.status,
+            wallet.status,
             wallet_limit,
             &mut active_wallet_count,
             &mut non_failed_wallet_count,
@@ -491,11 +501,11 @@ async fn test_wallet_status_if_not_deleted_does_not_overwrite_deleted_wallets() 
     db.mark_wallet_as_deleted(&wallet_checksum).await.unwrap();
 
     let marked_failed = db
-        .update_wallet_status_if_not_deleted(&wallet_checksum, "failed")
+        .update_wallet_status_if_not_deleted(&wallet_checksum, WalletStatus::Failed)
         .await
         .unwrap();
     let marked_ready = db
-        .update_wallet_status_if_not_deleted(&wallet_checksum, "ready")
+        .update_wallet_status_if_not_deleted(&wallet_checksum, WalletStatus::Ready)
         .await
         .unwrap();
 
@@ -510,7 +520,7 @@ async fn test_wallet_status_if_not_deleted_does_not_overwrite_deleted_wallets() 
         .await
         .unwrap()
         .expect("wallet should exist");
-    assert_eq!(wallet.status, "deleted");
+    assert_eq!(wallet.status, WalletStatus::Deleted);
 }
 
 #[tokio::test]
@@ -720,11 +730,7 @@ async fn test_transaction_ordering_expression_index_is_applied() {
             first_seen_at,
             confirmed_at,
             parent_txid: None,
-            transaction_status: if confirmed_at.is_some() {
-                "confirmed".to_string()
-            } else {
-                "pending".to_string()
-            },
+            transaction_status: TransactionStatus::from_confirmed(confirmed_at.is_some()),
             replaced_by_txid: None,
             replaced_at: None,
         })
@@ -927,14 +933,11 @@ fn test_twilio_locale_all_languages_are_valid() {
         let locale = lang.twilio_locale();
         assert!(
             !locale.is_empty(),
-            "Locale should not be empty for {:?}",
-            lang
+            "Locale should not be empty for {lang:?}"
         );
         assert!(
             locale.chars().all(|c| c.is_ascii_lowercase() || c == '-'),
-            "Locale should be lowercase ASCII for {:?}: {}",
-            lang,
-            locale
+            "Locale should be lowercase ASCII for {lang:?}: {locale}"
         );
     }
 }
@@ -1402,12 +1405,16 @@ async fn test_inactive_contacts_do_not_consume_limit_slots() {
         2,
         "Inactive contacts should remain persisted"
     );
-    assert!(contacts
-        .iter()
-        .any(|contact| contact.id.as_deref() == Some(&active_contact_id) && contact.is_active));
-    assert!(contacts
-        .iter()
-        .any(|contact| contact.id.as_deref() == Some(&inactive_contact_id) && !contact.is_active));
+    assert!(
+        contacts
+            .iter()
+            .any(|contact| contact.id.as_deref() == Some(&active_contact_id) && contact.is_active)
+    );
+    assert!(
+        contacts.iter().any(
+            |contact| contact.id.as_deref() == Some(&inactive_contact_id) && !contact.is_active
+        )
+    );
 }
 
 // ============================
@@ -1435,7 +1442,7 @@ async fn test_transaction_ordering_prefers_confirmed_at() {
         .await
         .unwrap();
 
-    let now = 1740000000u64; // Recent timestamp
+    let now = 1_740_000_000_u64; // Recent timestamp
 
     // Transaction 1: Old confirmed transaction imported recently
     // (e.g. Genesis block tx synced today — confirmed_at is old, first_seen_at is now)
@@ -1447,9 +1454,9 @@ async fn test_transaction_ordering_prefers_confirmed_at() {
         fee_sats: None,
         block_height: Some(1),
         first_seen_at: now,
-        confirmed_at: Some(1231006505), // Jan 3, 2009 (Genesis block)
+        confirmed_at: Some(1_231_006_505), // Jan 3, 2009 (Genesis block)
         parent_txid: None,
-        transaction_status: "confirmed".to_string(),
+        transaction_status: TransactionStatus::Confirmed,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1463,11 +1470,11 @@ async fn test_transaction_ordering_prefers_confirmed_at() {
         transaction_type: EventType::Receive,
         amount_sats: 1000,
         fee_sats: None,
-        block_height: Some(800000),
+        block_height: Some(800_000),
         first_seen_at: now - 100,
         confirmed_at: Some(now - 50),
         parent_txid: None,
-        transaction_status: "confirmed".to_string(),
+        transaction_status: TransactionStatus::Confirmed,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1485,7 +1492,7 @@ async fn test_transaction_ordering_prefers_confirmed_at() {
         first_seen_at: now + 10,
         confirmed_at: None,
         parent_txid: None,
-        transaction_status: "pending".to_string(),
+        transaction_status: TransactionStatus::Pending,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1545,7 +1552,7 @@ async fn test_wallet_last_activity_uses_confirmed_at_for_confirmed_transactions(
         "Wallet without transactions should have no last_activity"
     );
 
-    let now = 1740000000u64;
+    let now = 1_740_000_000_u64;
 
     db.insert_transaction(&TransactionInsert {
         txid: "tx_old_confirmed".to_string(),
@@ -1555,9 +1562,9 @@ async fn test_wallet_last_activity_uses_confirmed_at_for_confirmed_transactions(
         fee_sats: None,
         block_height: Some(1),
         first_seen_at: now,
-        confirmed_at: Some(1231006505),
+        confirmed_at: Some(1_231_006_505),
         parent_txid: None,
-        transaction_status: "confirmed".to_string(),
+        transaction_status: TransactionStatus::Confirmed,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1570,11 +1577,11 @@ async fn test_wallet_last_activity_uses_confirmed_at_for_confirmed_transactions(
         transaction_type: EventType::Receive,
         amount_sats: 1000,
         fee_sats: None,
-        block_height: Some(800000),
+        block_height: Some(800_000),
         first_seen_at: now - 100,
         confirmed_at: Some(now - 50),
         parent_txid: None,
-        transaction_status: "confirmed".to_string(),
+        transaction_status: TransactionStatus::Confirmed,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1591,7 +1598,7 @@ async fn test_wallet_last_activity_uses_confirmed_at_for_confirmed_transactions(
         first_seen_at: now - 200,
         confirmed_at: None,
         parent_txid: None,
-        transaction_status: "pending".to_string(),
+        transaction_status: TransactionStatus::Pending,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1630,7 +1637,7 @@ async fn test_wallet_last_activity_falls_back_to_first_seen_at_for_pending_trans
         .await
         .unwrap();
 
-    let pending_first_seen_at = 1740000200u64;
+    let pending_first_seen_at = 1_740_000_200_u64;
 
     db.insert_transaction(&TransactionInsert {
         txid: "tx_pending_only".to_string(),
@@ -1642,7 +1649,7 @@ async fn test_wallet_last_activity_falls_back_to_first_seen_at_for_pending_trans
         first_seen_at: pending_first_seen_at,
         confirmed_at: None,
         parent_txid: None,
-        transaction_status: "pending".to_string(),
+        transaction_status: TransactionStatus::Pending,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1681,19 +1688,19 @@ async fn test_transaction_pagination_uses_cursor() {
         .await
         .unwrap();
 
-    let base_timestamp = 1740000000u64;
+    let base_timestamp = 1_740_000_000_u64;
     for (offset, txid) in ["tx_c", "tx_b", "tx_a"].iter().enumerate() {
         db.insert_transaction(&TransactionInsert {
             txid: txid.to_string(),
             wallet_checksum: wallet_checksum.clone(),
             transaction_type: EventType::Receive,
-            amount_sats: 1_000 + offset as i64,
+            amount_sats: 1_000 + i64::try_from(offset).unwrap(),
             fee_sats: None,
-            block_height: Some(100 + offset as u32),
+            block_height: Some(100 + u32::try_from(offset).unwrap()),
             first_seen_at: base_timestamp + offset as u64,
             confirmed_at: Some(base_timestamp + offset as u64),
             parent_txid: None,
-            transaction_status: "confirmed".to_string(),
+            transaction_status: TransactionStatus::Confirmed,
             replaced_by_txid: None,
             replaced_at: None,
         })
@@ -1779,7 +1786,7 @@ async fn test_transaction_pagination_since_timestamp_returns_changed_rows() {
         first_seen_at: 1_000,
         confirmed_at: Some(1_000),
         parent_txid: None,
-        transaction_status: "confirmed".to_string(),
+        transaction_status: TransactionStatus::Confirmed,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1796,7 +1803,7 @@ async fn test_transaction_pagination_since_timestamp_returns_changed_rows() {
         first_seen_at: 1_100,
         confirmed_at: None,
         parent_txid: None,
-        transaction_status: "replaced".to_string(),
+        transaction_status: TransactionStatus::Replaced,
         replaced_by_txid: Some("tx_replacement".to_string()),
         replaced_at: Some(1_500),
     })
@@ -1834,7 +1841,7 @@ async fn test_get_wallets_for_tier_sync_uses_transaction_last_activity() {
         .insert_wallet("Empty Sync Wallet", "descriptor_sync_empty", "foss-user")
         .await
         .unwrap();
-    db.update_wallet_status(&empty_wallet_checksum, "ready")
+    db.update_wallet_status(&empty_wallet_checksum, WalletStatus::Ready)
         .await
         .unwrap();
 
@@ -1842,7 +1849,7 @@ async fn test_get_wallets_for_tier_sync_uses_transaction_last_activity() {
         .insert_wallet("Sync Wallet", "descriptor_sync", "foss-user")
         .await
         .unwrap();
-    db.update_wallet_status(&wallet_checksum, "ready")
+    db.update_wallet_status(&wallet_checksum, WalletStatus::Ready)
         .await
         .unwrap();
 
@@ -1856,7 +1863,7 @@ async fn test_get_wallets_for_tier_sync_uses_transaction_last_activity() {
         first_seen_at: 1_740_000_123,
         confirmed_at: None,
         parent_txid: None,
-        transaction_status: "pending".to_string(),
+        transaction_status: TransactionStatus::Pending,
         replaced_by_txid: None,
         replaced_at: None,
     })
@@ -1918,12 +1925,12 @@ async fn test_get_wallets_for_tier_sync_excludes_pending_descriptor_wallets() {
             "Pending Address",
             "addr(bcrt1qpendingaddresssync)",
             "foss-user",
-            "address",
+            WalletType::Address,
         )
         .await
         .unwrap();
 
-    db.update_wallet_status(&ready_descriptor_checksum, "ready")
+    db.update_wallet_status(&ready_descriptor_checksum, WalletStatus::Ready)
         .await
         .unwrap();
 
@@ -1978,7 +1985,7 @@ async fn test_include_notifications_batches_correctly() {
         .await
         .unwrap();
 
-    let now = 1740000000u64;
+    let now = 1_740_000_000_u64;
 
     // Insert two transactions
     for (i, txid) in ["tx_a", "tx_b"].iter().enumerate() {
@@ -1986,13 +1993,13 @@ async fn test_include_notifications_batches_correctly() {
             txid: txid.to_string(),
             wallet_checksum: wallet_checksum.clone(),
             transaction_type: EventType::Receive,
-            amount_sats: 1000 * (i as i64 + 1),
+            amount_sats: 1000 * (i64::try_from(i).unwrap() + 1),
             fee_sats: None,
-            block_height: Some(100 + i as u32),
+            block_height: Some(100 + u32::try_from(i).unwrap()),
             first_seen_at: now + i as u64,
             confirmed_at: Some(now + i as u64),
             parent_txid: None,
-            transaction_status: "confirmed".to_string(),
+            transaction_status: TransactionStatus::Confirmed,
             replaced_by_txid: None,
             replaced_at: None,
         })
@@ -2060,29 +2067,36 @@ async fn test_include_notifications_batches_correctly() {
         "tx_b should have 1 notification"
     );
     assert_eq!(tx_b.notification_status[0].contact_name, "Charlie");
-    assert_eq!(tx_b.notification_status[0].status, "failed");
+    assert_eq!(
+        tx_b.notification_status[0].status,
+        NotificationDeliveryStatus::Failed
+    );
 }
 
 #[tokio::test]
 async fn test_auth_rate_limit_blocks_after_threshold_within_window() {
     let (db, _temp_dir) = create_test_db().await;
 
-    assert!(db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
-    assert!(db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
-    assert!(db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
-    assert!(!db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
+    assert!(
+        db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2096,36 +2110,42 @@ async fn test_auth_rate_limit_is_scoped_by_endpoint_and_identifier() {
             .unwrap();
     }
 
-    assert!(db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
-    assert!(db
-        .check_auth_rate_limit("forgot_password", "other@example.com", 3, 60)
-        .await
-        .unwrap());
+    assert!(
+        db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.check_auth_rate_limit("forgot_password", "other@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
 async fn test_auth_rate_limit_normalizes_identifier() {
     let (db, _temp_dir) = create_test_db().await;
 
-    assert!(db
-        .check_auth_rate_limit("register", " Person@Example.com ", 3, 60)
-        .await
-        .unwrap());
-    assert!(db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
-    assert!(db
-        .check_auth_rate_limit("register", "PERSON@EXAMPLE.COM", 3, 60)
-        .await
-        .unwrap());
-    assert!(!db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
+    assert!(
+        db.check_auth_rate_limit("register", " Person@Example.com ", 3, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.check_auth_rate_limit("register", "PERSON@EXAMPLE.COM", 3, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2156,10 +2176,11 @@ async fn test_auth_rate_limit_resets_after_block_expires() {
         .unwrap();
     }
 
-    assert!(db
-        .check_auth_rate_limit("forgot_password", "person@example.com", 3, 60)
-        .await
-        .unwrap());
+    assert!(
+        db.check_auth_rate_limit("forgot_password", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2188,10 +2209,11 @@ async fn test_auth_rate_limit_stays_blocked_until_expiry() {
         .unwrap();
     }
 
-    assert!(!db
-        .check_auth_rate_limit("forgot_password", "person@example.com", 3, 60)
-        .await
-        .unwrap());
+    assert!(
+        !db.check_auth_rate_limit("forgot_password", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2246,10 +2268,11 @@ async fn test_unblocked_endpoint_rate_limit_row_is_not_an_error() {
     // Newly created limiter rows intentionally have a NULL blocked_until.
     // Reading that nullable value must report "not blocked", not fail the
     // login request with an internal server error.
-    assert!(!db
-        .is_endpoint_rate_limited("login_ip", "hashed-address")
-        .await
-        .unwrap());
+    assert!(
+        !db.is_endpoint_rate_limited("login_ip", "hashed-address")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2270,10 +2293,11 @@ async fn test_auth_rate_limit_resets_after_window_expires() {
         .unwrap();
     }
 
-    assert!(db
-        .check_auth_rate_limit("register", "person@example.com", 3, 60)
-        .await
-        .unwrap());
+    assert!(
+        db.check_auth_rate_limit("register", "person@example.com", 3, 60)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2295,7 +2319,7 @@ async fn expiring_subscription_clears_stripe_id_without_changing_tier() {
         &user_id,
         &SubscriptionUpdateParams {
             subscription_tier: "personal",
-            subscription_status: "active",
+            subscription_status: SubscriptionStatus::Active,
             stripe_subscription_id: Some("sub_current"),
             subscription_started_at: None,
             subscription_ends_at: None,
@@ -2309,7 +2333,7 @@ async fn expiring_subscription_clears_stripe_id_without_changing_tier() {
 
     let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
     assert_eq!(user.subscription_tier.as_str(), "personal");
-    assert_eq!(user.subscription_status, "expired");
+    assert_eq!(user.subscription_status, SubscriptionStatus::Expired);
     assert_eq!(user.stripe_subscription_id, None);
 }
 
@@ -2336,39 +2360,45 @@ async fn stripe_webhook_events_are_idempotent_and_ordered() {
     let duplicate_claim = duplicate_claim.unwrap();
     assert_ne!(first_claim.is_some(), duplicate_claim.is_some());
     let claim_token = first_claim.or(duplicate_claim).unwrap();
-    assert!(db
-        .refresh_stripe_webhook_claim("evt_1", &claim_token)
-        .await
-        .unwrap());
-    assert!(!db
-        .refresh_stripe_webhook_claim("evt_1", "wrong-token")
-        .await
-        .unwrap());
-    assert!(db
-        .complete_stripe_webhook_event("evt_1", &claim_token)
-        .await
-        .unwrap());
+    assert!(
+        db.refresh_stripe_webhook_claim("evt_1", &claim_token)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.refresh_stripe_webhook_claim("evt_1", "wrong-token")
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.complete_stripe_webhook_event("evt_1", &claim_token)
+            .await
+            .unwrap()
+    );
     assert!(db.is_stripe_webhook_event_complete("evt_1").await.unwrap());
-    assert!(db
-        .claim_stripe_webhook_event("evt_1", 200, "customer.subscription.updated")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.claim_stripe_webhook_event("evt_1", 200, "customer.subscription.updated")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let failed_claim = db
         .claim_stripe_webhook_event("evt_failed", 200, "customer.subscription.updated")
         .await
         .unwrap()
         .unwrap();
-    assert!(db
-        .fail_stripe_webhook_event("evt_failed", &failed_claim)
-        .await
-        .unwrap());
-    assert!(db
-        .claim_stripe_webhook_event("evt_failed", 200, "customer.subscription.updated")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.fail_stripe_webhook_event("evt_failed", &failed_claim)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.claim_stripe_webhook_event("evt_failed", 200, "customer.subscription.updated")
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     assert!(!db.trial_ending_email_was_sent("evt_failed").await.unwrap());
     assert!(db.mark_trial_ending_email_sent("evt_failed").await.unwrap());
@@ -2377,7 +2407,7 @@ async fn stripe_webhook_events_are_idempotent_and_ordered() {
 
     let newer = SubscriptionUpdateParams {
         subscription_tier: "personal",
-        subscription_status: "active",
+        subscription_status: SubscriptionStatus::Active,
         stripe_subscription_id: Some("sub_new"),
         subscription_started_at: None,
         subscription_ends_at: None,
@@ -2385,35 +2415,44 @@ async fn stripe_webhook_events_are_idempotent_and_ordered() {
     };
     let older = SubscriptionUpdateParams {
         subscription_tier: "team",
-        subscription_status: "expired",
+        subscription_status: SubscriptionStatus::Expired,
         stripe_subscription_id: None,
         subscription_started_at: None,
         subscription_ends_at: None,
         trial_ends_at: None,
     };
-    assert!(db
-        .update_user_subscription_for_stripe_event(&user_id, &newer, 200, "evt_newer", false)
-        .await
-        .unwrap());
-    assert!(!db
-        .update_user_subscription_for_stripe_event(&user_id, &older, 199, "evt_older", false)
-        .await
-        .unwrap());
+    assert!(
+        db.update_user_subscription_for_stripe_event(&user_id, &newer, 200, "evt_newer", false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.update_user_subscription_for_stripe_event(&user_id, &older, 199, "evt_older", false)
+            .await
+            .unwrap()
+    );
     let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
     assert_eq!(user.subscription_tier.as_str(), "personal");
-    assert_eq!(user.subscription_status, "active");
+    assert_eq!(user.subscription_status, SubscriptionStatus::Active);
     assert!(db
         .update_user_subscription_for_stripe_event(&user_id, &newer, 200, "evt_reconciled", true,)
         .await
         .unwrap());
-    assert!(db
-        .update_user_subscription_for_stripe_event(&user_id, &newer, 200, "evt_reconciled", false)
+    assert!(
+        db.update_user_subscription_for_stripe_event(
+            &user_id,
+            &newer,
+            200,
+            "evt_reconciled",
+            false
+        )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
     let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
     assert_eq!(user.subscription_tier.as_str(), "personal");
-    assert_eq!(user.subscription_status, "active");
+    assert_eq!(user.subscription_status, SubscriptionStatus::Active);
 }
 
 #[tokio::test]
@@ -2449,7 +2488,7 @@ async fn btcpay_events_are_idempotent_ordered_and_bound_to_the_current_checkout(
             customer_id: "customer-old",
             plan_id: "plan-personal",
             subscription_tier: "personal",
-            subscription_status: "active",
+            subscription_status: SubscriptionStatus::Active,
             subscription_started_at: Some(old_started_at),
             subscription_ends_at: None,
         })
@@ -2471,7 +2510,7 @@ async fn btcpay_events_are_idempotent_ordered_and_bound_to_the_current_checkout(
             customer_id: "customer-new",
             plan_id: "plan-team",
             subscription_tier: "team",
-            subscription_status: "active",
+            subscription_status: SubscriptionStatus::Active,
             subscription_started_at: Some(new_started_at),
             subscription_ends_at: None,
         })
@@ -2490,7 +2529,7 @@ async fn btcpay_events_are_idempotent_ordered_and_bound_to_the_current_checkout(
             customer_id: "customer-new",
             plan_id: "plan-team",
             subscription_tier: "team",
-            subscription_status: "active",
+            subscription_status: SubscriptionStatus::Active,
             subscription_started_at: Some("2026-09-20T11:00:00+00:00"),
             subscription_ends_at: Some("2026-10-20T11:00:00+00:00"),
         })
@@ -2508,7 +2547,7 @@ async fn btcpay_events_are_idempotent_ordered_and_bound_to_the_current_checkout(
         customer_id: "customer-old",
         plan_id: "plan-personal",
         subscription_tier: "personal",
-        subscription_status: "expired",
+        subscription_status: SubscriptionStatus::Expired,
         subscription_started_at: None,
         subscription_ends_at: None,
     };
@@ -2535,7 +2574,7 @@ async fn btcpay_events_are_idempotent_ordered_and_bound_to_the_current_checkout(
             customer_id: "customer-new",
             plan_id: "plan-team",
             subscription_tier: "team",
-            subscription_status: "active",
+            subscription_status: SubscriptionStatus::Active,
             subscription_started_at: Some(new_started_at),
             subscription_ends_at: None,
         })
@@ -2546,18 +2585,19 @@ async fn btcpay_events_are_idempotent_ordered_and_bound_to_the_current_checkout(
 
     let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
     assert_eq!(user.subscription_tier.as_str(), "team");
-    assert_eq!(user.subscription_status, "active");
+    assert_eq!(user.subscription_status, SubscriptionStatus::Active);
     assert_eq!(
         user.subscription_started_at.as_deref(),
         Some(new_started_at)
     );
-    assert!(db
-        .get_billing_checkout_by_token("checkout-new")
-        .await
-        .unwrap()
-        .unwrap()
-        .completed_at
-        .is_some());
+    assert!(
+        db.get_billing_checkout_by_token("checkout-new")
+            .await
+            .unwrap()
+            .unwrap()
+            .completed_at
+            .is_some()
+    );
 
     db.pool
         .get()
@@ -2569,11 +2609,12 @@ async fn btcpay_events_are_idempotent_ordered_and_bound_to_the_current_checkout(
             ["checkout-new"],
         )
         .unwrap();
-    assert!(db
-        .get_pending_billing_checkout("checkout-new")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.get_pending_billing_checkout("checkout-new")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

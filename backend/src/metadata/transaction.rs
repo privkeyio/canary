@@ -1,8 +1,16 @@
+//! Transaction storage: inserting and confirming transactions, labels and BIP-329
+//! export, replacement and parent links, paged wallet history and per-transaction
+//! notification logs.
+
 use super::pool::MetadataDb;
-use super::types::*;
+use super::types::{
+    Bip329Label, EventType, NotificationLogParams, NotificationStatus, Transaction,
+    TransactionCursor, TransactionInsert, TransactionPage, TransactionPageRequest,
+    TransactionWithWallet,
+};
 use anyhow::Result;
 use bdk_wallet::rusqlite::{params, params_from_iter, types::Value};
-use tokio::task::spawn_blocking;
+use std::fmt::Write as _;
 use tracing::warn;
 
 impl MetadataDb {
@@ -10,11 +18,9 @@ impl MetadataDb {
     // TRANSACTION OPERATIONS
     // ============================
     pub async fn insert_transaction(&self, transaction: &TransactionInsert) -> Result<String> {
-        let pool = self.pool.clone();
         let transaction = transaction.clone();
 
-        spawn_blocking(move || -> Result<String> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             conn.execute(
                 "INSERT OR IGNORE INTO transactions (txid, wallet_checksum, transaction_type, amount_sats, fee_sats, block_height, first_seen_at, confirmed_at, parent_txid, transaction_status, replaced_by_txid, replaced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -28,13 +34,13 @@ impl MetadataDb {
                     transaction.first_seen_at,
                     transaction.confirmed_at,
                     transaction.parent_txid.as_ref(),
-                    &transaction.transaction_status,
+                    transaction.transaction_status,
                     transaction.replaced_by_txid.as_ref(),
                     transaction.replaced_at,
                 ],
             )?;
             Ok(transaction.txid.clone())
-        }).await?
+        }).await
     }
 
     pub async fn get_transaction_by_txid(
@@ -42,12 +48,10 @@ impl MetadataDb {
         wallet_checksum: &str,
         txid: &str,
     ) -> Result<Option<Transaction>> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let txid = txid.to_string();
 
-        spawn_blocking(move || -> Result<Option<Transaction>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT txid, wallet_checksum, transaction_type, amount_sats, fee_sats, block_height, first_seen_at, confirmed_at, parent_txid, transaction_status, replaced_by_txid, replaced_at
                  FROM transactions
@@ -77,7 +81,7 @@ impl MetadataDb {
                 Some(row) => Ok(Some(row?)),
                 None => Ok(None),
             }
-        }).await?
+        }).await
     }
 
     pub async fn update_transaction_confirmation(
@@ -87,18 +91,16 @@ impl MetadataDb {
         block_height: u32,
         confirmed_at: u64,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let txid = txid.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let changes = conn.execute(
                 "UPDATE transactions SET block_height = ?1, confirmed_at = ?2, transaction_status = 'confirmed' WHERE wallet_checksum = ?3 AND txid = ?4",
                 params![block_height, confirmed_at, &checksum, &txid],
             )?;
             Ok(changes > 0)
-        }).await?
+        }).await
     }
 
     /// Set or clear the user-facing BIP-329 label for a transaction.
@@ -108,20 +110,18 @@ impl MetadataDb {
         txid: &str,
         label: Option<&str>,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let txid = txid.to_string();
         let label = label.map(str::to_string);
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let changes = conn.execute(
                 "UPDATE transactions SET label = ?1 WHERE wallet_checksum = ?2 AND txid = ?3",
                 params![label, checksum, txid],
             )?;
             Ok(changes > 0)
         })
-        .await?
+        .await
     }
 
     pub async fn update_transaction_labels(
@@ -129,11 +129,9 @@ impl MetadataDb {
         wallet_checksum: &str,
         labels: &[(String, Option<String>)],
     ) -> Result<usize> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let labels = labels.to_vec();
-        spawn_blocking(move || -> Result<usize> {
-            let mut conn = pool.get()?;
+        self.with_conn(move |conn| {
             let tx = conn.transaction()?;
             let mut statement = tx.prepare(
                 "UPDATE transactions SET label = ?1 WHERE wallet_checksum = ?2 AND txid = ?3",
@@ -146,14 +144,12 @@ impl MetadataDb {
             tx.commit()?;
             Ok(updated)
         })
-        .await?
+        .await
     }
 
     pub async fn get_transaction_labels(&self, wallet_checksum: &str) -> Result<Vec<Bip329Label>> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
-        spawn_blocking(move || -> Result<Vec<Bip329Label>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut statement = conn.prepare(
                 "SELECT txid, label FROM transactions
                  WHERE wallet_checksum = ?1 AND label IS NOT NULL AND TRIM(label) != ''
@@ -170,7 +166,7 @@ impl MetadataDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(labels)
         })
-        .await?
+        .await
     }
 
     pub async fn update_transaction_parent(
@@ -179,13 +175,11 @@ impl MetadataDb {
         txid: &str,
         parent_txid: &str,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let txid = txid.to_string();
         let parent_txid = parent_txid.to_string();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let changes = conn.execute(
                 "UPDATE transactions
                  SET parent_txid = ?1
@@ -195,7 +189,7 @@ impl MetadataDb {
             )?;
             Ok(changes > 0)
         })
-        .await?
+        .await
     }
 
     pub async fn get_transactions_by_wallet_checksum(
@@ -224,15 +218,13 @@ impl MetadataDb {
         wallet_checksum: &str,
         request: TransactionPageRequest,
     ) -> Result<TransactionPage> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let limit = request.limit;
         let include_notifications = request.include_notifications;
         let cursor = request.cursor.clone();
         let since_timestamp = request.since_timestamp;
 
-        spawn_blocking(move || -> Result<TransactionPage> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let sort_timestamp_expr = "COALESCE(t.confirmed_at, t.first_seen_at)";
             let change_timestamp_expr = "MAX(COALESCE(t.confirmed_at, t.first_seen_at), COALESCE(t.replaced_at, 0))";
             let mut query =
@@ -244,25 +236,25 @@ impl MetadataDb {
             let mut query_params = vec![Value::from(checksum.clone())];
 
             if let Some(since_timestamp) = since_timestamp {
-                query.push_str(&format!(" AND {} >= ?", change_timestamp_expr));
-                query_params.push(Value::from(since_timestamp as i64));
+                let _ = write!(query, " AND {change_timestamp_expr} >= ?");
+                query_params.push(Value::from(i64::try_from(since_timestamp).unwrap_or(i64::MAX)));
             }
 
             if let Some(cursor) = &cursor {
-                query.push_str(&format!(
-                    " AND ({} < ? OR ({} = ? AND t.txid < ?))",
-                    sort_timestamp_expr, sort_timestamp_expr
-                ));
-                query_params.push(Value::from(cursor.sort_timestamp as i64));
-                query_params.push(Value::from(cursor.sort_timestamp as i64));
+                let _ = write!(
+                    query,
+                    " AND ({sort_timestamp_expr} < ? OR ({sort_timestamp_expr} = ? AND t.txid < ?))"
+                );
+                query_params.push(Value::from(i64::try_from(cursor.sort_timestamp).unwrap_or(i64::MAX)));
+                query_params.push(Value::from(i64::try_from(cursor.sort_timestamp).unwrap_or(i64::MAX)));
                 query_params.push(Value::from(cursor.txid.clone()));
             }
 
-            query.push_str(&format!(
-                " ORDER BY {} DESC, t.txid DESC LIMIT ?",
-                sort_timestamp_expr
-            ));
-            query_params.push(Value::from((limit + 1) as i64));
+            let _ = write!(
+                query,
+                " ORDER BY {sort_timestamp_expr} DESC, t.txid DESC LIMIT ?"
+            );
+            query_params.push(Value::from(i64::try_from(limit + 1).unwrap_or(i64::MAX)));
 
             let mut stmt = conn.prepare(&query)?;
 
@@ -361,7 +353,7 @@ impl MetadataDb {
                 has_more,
                 applied_since_timestamp: since_timestamp,
             })
-        }).await?
+        }).await
     }
 
     pub async fn get_transaction_notifications(
@@ -369,12 +361,10 @@ impl MetadataDb {
         wallet_checksum: &str,
         txid: &str,
     ) -> Result<Vec<NotificationStatus>> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let txid = txid.to_string();
 
-        spawn_blocking(move || -> Result<Vec<NotificationStatus>> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT nl.contact_name_snapshot, nl.provider_name, nl.status,
                         nl.error_message, nl.notification_target_snapshot, nl.provider_type_snapshot,
@@ -401,7 +391,7 @@ impl MetadataDb {
             })?;
 
             Ok(notification_iter.collect::<std::result::Result<Vec<_>, _>>()?)
-        }).await?
+        }).await
     }
 
     /// Insert notification log for transaction-based notifications (new schema)
@@ -412,19 +402,19 @@ impl MetadataDb {
         params: &NotificationLogParams<'_>,
         notification_type: &str,
     ) -> Result<String> {
-        let pool = self.pool.clone();
         let transaction_txid = transaction_txid.to_string();
         let transaction_wallet_checksum = transaction_wallet_checksum.to_string();
         let notification_method_id = params.notification_method_id.to_string();
         let provider_name = params.provider_name.to_string();
-        let provider_message_id = params.provider_message_id.map(|s| s.to_string());
-        let status = params.status.to_string();
-        let error_message = params.error_message.map(|s| s.to_string());
+        let provider_message_id = params
+            .provider_message_id
+            .map(std::string::ToString::to_string);
+        let status = params.status;
+        let error_message = params.error_message.map(std::string::ToString::to_string);
         let message_content = params.message_content.to_string();
         let notification_type = notification_type.to_string();
 
-        spawn_blocking(move || -> Result<String> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let log_id = uuid::Uuid::new_v4().to_string();
 
             // Get the contact info at the time of notification to preserve it
@@ -465,7 +455,7 @@ impl MetadataDb {
                 ],
             )?;
             Ok(log_id)
-        }).await?
+        }).await
     }
 
     /// Mark a transaction as replaced by another transaction (RBF)
@@ -475,7 +465,6 @@ impl MetadataDb {
         original_txid: &str,
         replaced_by_txid: &str,
     ) -> Result<bool> {
-        let pool = self.pool.clone();
         let checksum = wallet_checksum.to_string();
         let original_txid = original_txid.to_string();
         let replaced_by_txid = replaced_by_txid.to_string();
@@ -484,8 +473,7 @@ impl MetadataDb {
             .unwrap()
             .as_secs();
 
-        spawn_blocking(move || -> Result<bool> {
-            let conn = pool.get()?;
+        self.with_conn(move |conn| {
             let affected = conn.execute(
                 "UPDATE transactions
                  SET transaction_status = 'replaced', replaced_by_txid = ?1, replaced_at = ?2
@@ -494,6 +482,6 @@ impl MetadataDb {
             )?;
             Ok(affected > 0)
         })
-        .await?
+        .await
     }
 }

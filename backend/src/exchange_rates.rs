@@ -1,3 +1,6 @@
+//! Bitcoin fiat exchange rates from `CoinGecko`, refreshed periodically into the
+//! metadata database, and the mapping from a browser locale to a default currency.
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use iso_currency::{Country, Currency};
@@ -5,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::time::{interval, sleep, Duration};
+use tokio::time::{Duration, interval, sleep};
 use unic_langid::LanguageIdentifier;
 
 #[cfg(test)]
@@ -35,7 +38,7 @@ struct CoinGeckoResponse {
 const EXCHANGE_RATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const EXCHANGE_RATE_MAX_ATTEMPTS: u32 = 3;
 const EXCHANGE_RATE_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
-const EXCHANGE_RATE_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+const EXCHANGE_RATE_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
 const COINGECKO_API_BASE_URL: &str = "https://api.coingecko.com";
 
 enum FetchRatesError {
@@ -119,7 +122,7 @@ impl ExchangeRateService {
         }
     }
 
-    /// Get currency code from a Country using iso_currency
+    /// Get currency code from a Country using `iso_currency`
     fn country_to_currency(country: Country) -> &'static str {
         let currencies = Currency::from_country(country);
         if let Some(currency) = currencies.first() {
@@ -134,7 +137,7 @@ impl ExchangeRateService {
     /// Handles various locale formats:
     /// - Simple: "en", "fr", "de"
     /// - With region: "en-US", "fr-FR", "de-DE"
-    /// - With underscore: "en_US", "de_DE"
+    /// - With underscore: "`en_US`", "`de_DE`"
     /// - With encoding: "de_DE.UTF-8", "en_US.UTF-8"
     /// - With script: "zh-Hant-TW", "zh-Hans-CN"
     /// - With quality: "fr;q=0.8", "en-US;q=0.9"
@@ -151,25 +154,25 @@ impl ExchangeRateService {
         // Parse with unic-langid (handles script tags like zh-Hant-TW correctly)
         if let Ok(lang_id) = normalized.parse::<LanguageIdentifier>() {
             // Try region first if available
-            if let Some(region) = lang_id.region {
-                if let Ok(country) = Country::from_str(&region.to_string()) {
-                    return Self::country_to_currency(country);
-                }
+            if let Some(region) = lang_id.region
+                && let Ok(country) = Country::from_str(&region.to_string())
+            {
+                return Self::country_to_currency(country);
             }
 
             // Fall back to language -> default country mapping
             let lang_str = lang_id.language.to_string();
-            if let Some(country_code) = Self::language_to_default_country(&lang_str) {
-                if let Ok(country) = Country::from_str(country_code) {
-                    return Self::country_to_currency(country);
-                }
+            if let Some(country_code) = Self::language_to_default_country(&lang_str)
+                && let Ok(country) = Country::from_str(country_code)
+            {
+                return Self::country_to_currency(country);
             }
         }
 
         "USD"
     }
 
-    /// Fetch exchange rates from CoinGecko API
+    /// Fetch exchange rates from `CoinGecko` API
     pub async fn fetch_rates(&self) -> Result<HashMap<String, ExchangeRate>> {
         let currencies = SUPPORTED_CURRENCIES.join(",").to_lowercase();
         let url = format!(
@@ -182,8 +185,7 @@ impl ExchangeRateService {
 
         for attempt in 1..=EXCHANGE_RATE_MAX_ATTEMPTS {
             eprintln!(
-                "Fetching exchange rates from CoinGecko (attempt {}/{})...",
-                attempt, EXCHANGE_RATE_MAX_ATTEMPTS
+                "Fetching exchange rates from CoinGecko (attempt {attempt}/{EXCHANGE_RATE_MAX_ATTEMPTS})..."
             );
 
             match self.fetch_rates_once(&url).await {
@@ -229,7 +231,7 @@ impl ExchangeRateService {
                 interval.tick().await;
 
                 if let Err(e) = self.fetch_and_store_rates().await {
-                    eprintln!("Failed to refresh exchange rates: {}", e);
+                    eprintln!("Failed to refresh exchange rates: {e}");
                 }
             }
         });
@@ -328,7 +330,7 @@ impl ExchangeRateService {
 
     fn retry_delay(&self, attempt: u32) -> Duration {
         self.retry_base_delay
-            .mul_f64(2_f64.powi((attempt.saturating_sub(1)) as i32))
+            .mul_f64(2_f64.powi(i32::try_from(attempt.saturating_sub(1)).unwrap_or(i32::MAX)))
     }
 }
 
@@ -471,8 +473,7 @@ mod tests {
         assert!(error.contains("Failed to fetch exchange rates"));
         assert!(
             elapsed >= Duration::from_millis(70),
-            "expected retries with backoff, got {:?}",
-            elapsed
+            "expected retries with backoff, got {elapsed:?}"
         );
     }
 

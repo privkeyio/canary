@@ -1,102 +1,35 @@
+mod common;
+
 use axum::{
     body::Body,
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use canary::{
-    api::{create_router_with_services, AppServices},
-    auth::AuthService,
-    config::{AppConfig, NetworkConfig, OperatingMode},
-    notifications::NotificationManager,
-    wallet::{WalletCreationService, WalletManager},
+use canary::{api::AppServices, auth::AuthService, config::OperatingMode};
+use common::{
+    ADMIN_MFA_SECRETS_FILE, LOCAL_FRONTEND_URL, TEST_JWT_SECRET, TEST_SELF_HOSTED_JWT_SECRET,
+    TestApp, body_to_json, test_config,
 };
-use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::sync::Arc;
-use tempfile::{tempdir, TempDir};
-use tokio::sync::{broadcast, Mutex};
+use tempfile::tempdir;
 use tower::ServiceExt;
-
-struct TestApp {
-    router: axum::Router,
-    app_services: Arc<AppServices>,
-    _temp_dir: TempDir,
-}
-
-const TEST_SELF_HOSTED_JWT_SECRET: &str = "test-self-hosted-jwt-secret";
 
 async fn create_test_app(mode: OperatingMode) -> TestApp {
     let temp_dir = tempdir().unwrap();
-    let temp_path = temp_dir.path().to_str().unwrap();
-    let test_db_path = format!("{}/test_metadata.sqlite", temp_path);
-
-    let frontend_url = Some("http://localhost:3001".to_string());
-
     let jwt_secret = match mode {
-        OperatingMode::Cloud => Some("test-jwt-secret".to_string()),
-        OperatingMode::SelfHosted => Some(TEST_SELF_HOSTED_JWT_SECRET.to_string()),
+        OperatingMode::Cloud => TEST_JWT_SECRET,
+        OperatingMode::SelfHosted => TEST_SELF_HOSTED_JWT_SECRET,
     };
-
-    let config = AppConfig::new_for_test(
-        NetworkConfig::Regtest,
-        Some("tcp://127.0.0.1:50001".to_string()),
-        "127.0.0.1:3000".to_string(),
-        temp_path.to_string(),
+    let config = test_config(
+        temp_dir.path(),
         mode,
-        frontend_url,
-        jwt_secret.clone(),
-    );
-
-    let (event_tx, _event_rx) =
-        broadcast::channel::<canary::metadata::TransactionNotification>(100);
-
-    let wallet_manager = Arc::new(
-        WalletManager::new(
-            event_tx,
-            temp_path.into(),
-            &test_db_path,
-            bdk_wallet::bitcoin::Network::Regtest,
-            "tcp://127.0.0.1:50001",
-            &config,
-        )
-        .await,
-    );
-
-    let app_services = {
-        let electrum_client = wallet_manager.get_electrum_client().await;
-        let wallet_creation_service = WalletCreationService::new(
-            wallet_manager.wallet_dir.clone(),
-            wallet_manager.metadata_db.clone(),
-            electrum_client,
-            wallet_manager.get_network(),
-            wallet_manager.clone(),
-        );
-        Arc::new(AppServices {
-            metadata_db: wallet_manager.metadata_db.clone(),
-            wallet_creation_service,
-        })
-    };
-
-    let notification_manager = Arc::new(Mutex::new(NotificationManager::new()));
-    let router = create_router_with_services(
-        app_services.clone(),
-        notification_manager,
-        None,
-        config,
-        None,
-    );
-
-    TestApp {
-        router,
-        app_services,
-        _temp_dir: temp_dir,
-    }
-}
-
-async fn body_to_json(body: Body) -> Value {
-    let bytes = body.collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).unwrap()
+        Some(LOCAL_FRONTEND_URL),
+        Some(jwt_secret),
+    )
+    // The cloud admin MFA test writes its synthetic factor here.
+    .with_admin_mfa_secrets_file(temp_dir.path().join(ADMIN_MFA_SECRETS_FILE));
+    TestApp::new(temp_dir, config, false).await
 }
 
 async fn create_user(
@@ -105,8 +38,7 @@ async fn create_user(
     password: &str,
     email_verified: bool,
 ) -> String {
-    let auth_service = AuthService::new("test-jwt-secret".to_string(), None);
-    let password_hash = auth_service.hash_password(password).unwrap();
+    let password_hash = AuthService::hash_password(password).unwrap();
 
     app_services
         .metadata_db
@@ -132,11 +64,13 @@ async fn demo_token(app: &axum::Router) -> String {
 
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split("; ")
-        .any(|attribute| attribute == "Secure"));
+    assert!(
+        response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split("; ")
+            .any(|attribute| attribute == "Secure")
+    );
 
     body_to_json(response.into_body()).await["token"]
         .as_str()
@@ -331,9 +265,11 @@ async fn test_self_hosted_http_public_origin_allows_login_mutation_and_logout() 
         .unwrap();
     assert_eq!(login_response.status(), StatusCode::OK);
     let cookie_header = login_response.headers()["set-cookie"].to_str().unwrap();
-    assert!(!cookie_header
-        .split("; ")
-        .any(|attribute| attribute == "Secure"));
+    assert!(
+        !cookie_header
+            .split("; ")
+            .any(|attribute| attribute == "Secure")
+    );
     let auth_cookie = extract_auth_cookie(
         login_response
             .headers()
@@ -374,9 +310,11 @@ async fn test_self_hosted_http_public_origin_allows_login_mutation_and_logout() 
     let logout_response = test_app.router.oneshot(logout_request).await.unwrap();
     assert_eq!(logout_response.status(), StatusCode::OK);
     let cookie_header = logout_response.headers()["set-cookie"].to_str().unwrap();
-    assert!(!cookie_header
-        .split("; ")
-        .any(|attribute| attribute == "Secure"));
+    assert!(
+        !cookie_header
+            .split("; ")
+            .any(|attribute| attribute == "Secure")
+    );
 }
 
 #[tokio::test]
@@ -775,9 +713,11 @@ async fn test_login_me_logout_invalidates_session() {
         .unwrap();
     assert_eq!(login_response.status(), StatusCode::OK);
     let cookie_header = login_response.headers()["set-cookie"].to_str().unwrap();
-    assert!(cookie_header
-        .split("; ")
-        .any(|attribute| attribute == "Secure"));
+    assert!(
+        cookie_header
+            .split("; ")
+            .any(|attribute| attribute == "Secure")
+    );
 
     let auth_cookie = extract_auth_cookie(
         login_response
@@ -819,9 +759,11 @@ async fn test_login_me_logout_invalidates_session() {
         .unwrap();
     assert_eq!(logout_response.status(), StatusCode::OK);
     let cookie_header = logout_response.headers()["set-cookie"].to_str().unwrap();
-    assert!(cookie_header
-        .split("; ")
-        .any(|attribute| attribute == "Secure"));
+    assert!(
+        cookie_header
+            .split("; ")
+            .any(|attribute| attribute == "Secure")
+    );
 
     let me_after_logout_request = Request::builder()
         .uri("/api/auth/me")
@@ -877,7 +819,7 @@ async fn test_cloud_mode_accepts_valid_bearer_token_with_session() {
     let me_request = Request::builder()
         .uri("/api/auth/me")
         .method("GET")
-        .header("authorization", format!("Bearer {}", token))
+        .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
 
@@ -889,7 +831,7 @@ async fn test_cloud_mode_accepts_valid_bearer_token_with_session() {
     let logout_request = Request::builder()
         .uri("/api/auth/logout")
         .method("POST")
-        .header("authorization", format!("Bearer {}", token))
+        .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
     let logout_response = test_app.router.oneshot(logout_request).await.unwrap();
@@ -1152,7 +1094,7 @@ async fn test_self_hosted_rejects_jwt_without_session() {
     let request = Request::builder()
         .uri("/api/wallets")
         .method("GET")
-        .header("authorization", format!("Bearer {}", token))
+        .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
 
@@ -1244,7 +1186,7 @@ async fn test_self_hosted_login_me_logout_invalidates_session() {
     let me_after_logout_bearer_request = Request::builder()
         .uri("/api/auth/me")
         .method("GET")
-        .header("authorization", format!("Bearer {}", bearer_token))
+        .header("authorization", format!("Bearer {bearer_token}"))
         .body(Body::empty())
         .unwrap();
 
@@ -1260,20 +1202,31 @@ async fn test_self_hosted_login_me_logout_invalidates_session() {
     );
 }
 
+async fn sign_in(app: &axum::Router, code: Option<String>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(Request::builder().method("POST").uri("/api/auth/login")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"email":"synthetic-admin@example.com", "password":"correct-horse-battery", "mfa_code":code}).to_string())).unwrap()).await.unwrap();
+    let status = response.status();
+    (status, body_to_json(response.into_body()).await)
+}
+async fn me(app: &axum::Router, token: &str) -> StatusCode {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
 #[tokio::test]
 async fn cloud_admin_requires_fresh_non_replayed_mfa_and_rejects_old_sessions() {
-    use bdk_wallet::rusqlite::{params, Connection};
+    use bdk_wallet::rusqlite::{Connection, params};
     use std::os::unix::fs::PermissionsExt;
-    struct RestoreEnv(Option<std::ffi::OsString>);
-    impl Drop for RestoreEnv {
-        fn drop(&mut self) {
-            if let Some(value) = &self.0 {
-                std::env::set_var("CANARY_ADMIN_MFA_SECRETS_FILE", value);
-            } else {
-                std::env::remove_var("CANARY_ADMIN_MFA_SECRETS_FILE");
-            }
-        }
-    }
     let app = create_test_app(OperatingMode::Cloud).await;
     let user_id = create_user(
         &app.app_services,
@@ -1282,42 +1235,20 @@ async fn cloud_admin_requires_fresh_non_replayed_mfa_and_rejects_old_sessions() 
         true,
     )
     .await;
-    let connection = Connection::open(app._temp_dir.path().join("test_metadata.sqlite")).unwrap();
+    let connection = Connection::open(&app.db_path).unwrap();
     connection
         .execute(
             "UPDATE users SET is_admin = 1 WHERE id = ?1",
             params![user_id],
         )
         .unwrap();
-    let file = app._temp_dir.path().join("mfa.json");
+    let file = app.temp_dir.path().join(ADMIN_MFA_SECRETS_FILE);
     // RFC 6238 test vector, not an actual enrollment secret.
     let secret = totp_rs::Secret::new(Box::from(*b"12345678901234567890"));
     std::fs::write(&file, json!({&user_id: secret.to_base32()}).to_string()).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let _restore = RestoreEnv(std::env::var_os("CANARY_ADMIN_MFA_SECRETS_FILE"));
-    std::env::set_var("CANARY_ADMIN_MFA_SECRETS_FILE", &file);
     let factor = totp_rs::Builder::new().with_secret(secret).build().unwrap();
-    async fn sign_in(app: &axum::Router, code: Option<String>) -> (StatusCode, Value) {
-        let response = app.clone().oneshot(Request::builder().method("POST").uri("/api/auth/login")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"email":"synthetic-admin@example.com", "password":"correct-horse-battery", "mfa_code":code}).to_string())).unwrap()).await.unwrap();
-        let status = response.status();
-        (status, body_to_json(response.into_body()).await)
-    }
-    async fn me(app: &axum::Router, token: &str) -> StatusCode {
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/auth/me")
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status()
-    }
-    let old_token = AuthService::new("test-jwt-secret".into(), None)
+    let old_token = AuthService::new(TEST_JWT_SECRET.into(), None)
         .generate_token(&user_id, "synthetic-admin@example.com", true, false)
         .unwrap();
     app.app_services
@@ -1337,7 +1268,7 @@ async fn cloud_admin_requires_fresh_non_replayed_mfa_and_rejects_old_sessions() 
         sign_in(&app.router, Some("wrong".into())).await.0,
         StatusCode::UNAUTHORIZED
     );
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
     let code = factor.generate(now).to_string();
     let (status, body) = sign_in(&app.router, Some(code.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
