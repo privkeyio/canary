@@ -1,6 +1,9 @@
+//! Process-wide background email queue. Callers enqueue emails from anywhere;
+//! one worker sends them to Resend in rate-limited batches and retries failures.
+
 use crate::email_service::BatchEmailRequest;
-use anyhow::{anyhow, Result};
-use once_cell::sync::OnceCell;
+use anyhow::{Result, anyhow};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -14,7 +17,7 @@ const BATCH_SEND_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_RETRIES: u32 = 3;
 
 /// Global email queue sender - initialized once during startup
-static EMAIL_QUEUE_SENDER: OnceCell<mpsc::UnboundedSender<QueuedEmail>> = OnceCell::new();
+static EMAIL_QUEUE_SENDER: OnceLock<mpsc::UnboundedSender<QueuedEmail>> = OnceLock::new();
 
 /// A queued email with retry metadata
 #[derive(Clone)]
@@ -32,13 +35,22 @@ pub struct EmailQueueConfig {
 }
 
 impl EmailQueueConfig {
-    pub fn from_env() -> Result<Self> {
-        let resend_api_key = std::env::var("RESEND_API_KEY")
-            .map_err(|_| anyhow!("RESEND_API_KEY environment variable not set"))?;
-        let resend_from_email = std::env::var("RESEND_FROM_EMAIL")
-            .map_err(|_| anyhow!("RESEND_FROM_EMAIL environment variable not set"))?;
-        let resend_from_name =
-            std::env::var("RESEND_FROM_NAME").unwrap_or_else(|_| "Canary Wallet".to_string());
+    /// Resolves the Resend settings, or explains which one is missing.
+    pub fn from_config(config: &crate::config::AppConfig) -> Result<Self> {
+        let email = config.email();
+        let resend_api_key = email
+            .resend_api_key
+            .as_ref()
+            .map(|key| key.expose().to_string())
+            .ok_or_else(|| anyhow!("RESEND_API_KEY environment variable not set"))?;
+        let resend_from_email = email
+            .resend_from_email
+            .clone()
+            .ok_or_else(|| anyhow!("RESEND_FROM_EMAIL environment variable not set"))?;
+        let resend_from_name = email
+            .resend_from_name
+            .clone()
+            .unwrap_or_else(|| "Canary Wallet".to_string());
 
         Ok(Self {
             resend_api_key,
@@ -61,7 +73,7 @@ pub fn queue_email(email: BatchEmailRequest) -> Result<()> {
 
     sender
         .send(queued)
-        .map_err(|e| anyhow!("Failed to queue email: {}", e))
+        .map_err(|e| anyhow!("Failed to queue email: {e}"))
 }
 
 /// Queue multiple emails for background sending
@@ -74,7 +86,7 @@ pub fn queue_emails(emails: Vec<BatchEmailRequest>) -> Result<()> {
 
 /// Start the email queue worker
 /// This should be called once during application initialization
-pub async fn start_email_queue_worker(config: EmailQueueConfig) -> Result<()> {
+pub fn start_email_queue_worker(config: EmailQueueConfig) -> Result<()> {
     // Create the channel
     let (sender, mut receiver) = mpsc::unbounded_channel();
 
@@ -108,7 +120,7 @@ pub async fn start_email_queue_worker(config: EmailQueueConfig) -> Result<()> {
                         ).await;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     // Timeout reached - send any pending emails
                     if !pending_emails.is_empty() {
                         send_batch_with_rate_limit(
@@ -138,8 +150,7 @@ async fn send_batch_with_rate_limit(
     // Enforce rate limit: ensure at least BATCH_SEND_INTERVAL has passed
     let elapsed = last_send_time.elapsed();
     if elapsed < BATCH_SEND_INTERVAL {
-        let sleep_duration = BATCH_SEND_INTERVAL - elapsed;
-        tokio::time::sleep(sleep_duration).await;
+        tokio::time::sleep(BATCH_SEND_INTERVAL.saturating_sub(elapsed)).await;
     }
 
     // Take up to MAX_BATCH_SIZE emails
@@ -156,46 +167,43 @@ async fn send_batch_with_rate_limit(
             let failure_count = results.len() - success_count;
 
             if failure_count > 0 {
-                println!(
-                    "📧 Sent batch: {} succeeded, {} failed",
-                    success_count, failure_count
-                );
+                println!("📧 Sent batch: {success_count} succeeded, {failure_count} failed");
             }
 
             // Handle individual failures - retry if possible
             for (idx, result) in results.into_iter().enumerate() {
-                if let Err(e) = result {
-                    if let Some(queued) = batch.get(idx) {
-                        if queued.retry_count < MAX_RETRIES {
-                            // Re-queue with incremented retry count
-                            let mut retry_email = queued.clone();
-                            retry_email.retry_count += 1;
+                if let Err(e) = result
+                    && let Some(queued) = batch.get(idx)
+                {
+                    if queued.retry_count < MAX_RETRIES {
+                        // Re-queue with incremented retry count
+                        let mut retry_email = queued.clone();
+                        retry_email.retry_count += 1;
 
-                            eprintln!(
-                                "⚠️  Retrying failed email (attempt {}/{}): {}",
-                                retry_email.retry_count, MAX_RETRIES, e
-                            );
+                        eprintln!(
+                            "⚠️  Retrying failed email (attempt {}/{}): {}",
+                            retry_email.retry_count, MAX_RETRIES, e
+                        );
 
-                            // Add exponential backoff delay before re-queuing
-                            let delay = Duration::from_millis(100 * (1 << retry_email.retry_count));
-                            let retry_email_clone = retry_email.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(delay).await;
-                                if let Some(sender) = EMAIL_QUEUE_SENDER.get() {
-                                    if let Err(e) = sender.send(retry_email_clone) {
-                                        eprintln!("❌ Failed to re-queue email: {}", e);
-                                    }
-                                }
-                            });
-                        } else {
-                            eprintln!("❌ Email failed after {} retries: {}", MAX_RETRIES, e);
-                        }
+                        // Add exponential backoff delay before re-queuing
+                        let delay = Duration::from_millis(100 * (1 << retry_email.retry_count));
+                        let retry_email_clone = retry_email.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            if let Some(sender) = EMAIL_QUEUE_SENDER.get()
+                                && let Err(e) = sender.send(retry_email_clone)
+                            {
+                                eprintln!("❌ Failed to re-queue email: {e}");
+                            }
+                        });
+                    } else {
+                        eprintln!("❌ Email failed after {MAX_RETRIES} retries: {e}");
                     }
                 }
             }
         }
         Err(e) => {
-            eprintln!("❌ Failed to send email batch: {}", e);
+            eprintln!("❌ Failed to send email batch: {e}");
 
             // Re-queue all emails for retry if under retry limit
             for queued in batch {
@@ -208,10 +216,10 @@ async fn send_batch_with_rate_limit(
                     let retry_email_clone = retry_email.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(delay).await;
-                        if let Some(sender) = EMAIL_QUEUE_SENDER.get() {
-                            if let Err(e) = sender.send(retry_email_clone) {
-                                eprintln!("❌ Failed to re-queue email: {}", e);
-                            }
+                        if let Some(sender) = EMAIL_QUEUE_SENDER.get()
+                            && let Err(e) = sender.send(retry_email_clone)
+                        {
+                            eprintln!("❌ Failed to re-queue email: {e}");
                         }
                     });
                 }
@@ -278,7 +286,7 @@ async fn decode_batch_response(
                             .get(idx)
                             .map(|email_data| email_data.id.clone())
                             .ok_or_else(|| {
-                                anyhow!("Missing email ID in batch response at index {}", idx)
+                                anyhow!("Missing email ID in batch response at index {idx}")
                             })
                     })
                     .collect())

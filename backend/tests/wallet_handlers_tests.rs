@@ -1,44 +1,40 @@
 //! Integration tests for wallet HTTP handlers
 //!
 //! Tests use self-hosted mode with an authenticated built-in admin user.
-//! Run with: cargo test --test wallet_handlers_tests -- --test-threads=1
+//! Run with: cargo test --test `wallet_handlers_tests`
+
+mod common;
 
 use axum::{
     body::Body,
-    http::{header::AUTHORIZATION, Request, StatusCode},
+    http::{Request, StatusCode, header::AUTHORIZATION},
 };
 use bdk_wallet::rusqlite::Connection;
 use canary::{
-    api::{create_router_with_services, AppServices},
-    auth::{AuthService, Claims},
-    config::{AppConfig, NetworkConfig, OperatingMode},
-    electrum::ElectrumClientManager,
-    metadata::{EventType, TransactionCursor, TransactionInsert},
-    notifications::NotificationManager,
-    wallet::{WalletCreationService, WalletManager},
     WalletDetailResponse, WalletMetadata, WalletsListResponse,
+    api::AppServices,
+    config::OperatingMode,
+    metadata::{EventType, TransactionCursor, TransactionInsert, TransactionStatus, WalletStatus},
+};
+use common::{
+    SELF_HOSTED_ADMIN_EMAIL, SELF_HOSTED_USER_ID, TEST_SELF_HOSTED_JWT_SECRET, TestApp,
+    VALID_TESTNET_DESCRIPTOR, body_to_json, create_self_hosted_admin_session,
+    create_session_for_user, test_config, test_token,
 };
 use http_body_util::BodyExt;
-use jsonwebtoken::{encode, EncodingKey, Header};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
-use tempfile::{tempdir, TempDir};
-use tokio::sync::{broadcast, Mutex};
+use tempfile::{TempDir, tempdir};
 use tower::ServiceExt;
-
-// Test data - valid testnet descriptor from system tests
-const VALID_TESTNET_DESCRIPTOR: &str = "wpkh(tpubDDDa5znrsZrYc3yVHe1iGrmsdrfSELKXK9AkkJL9LNQB2FwTbgtZBdVEunSv5qdLADWyTDXcA5scsjGBjPGsrWmxHuanS6nH5iRh3uZ4Uj5/<0;1>/*)";
-const TEST_SELF_HOSTED_JWT_SECRET: &str = "test-self-hosted-jwt-secret";
 
 // Valid testnet XPUB (same key, no descriptor wrapper)
 const VALID_TESTNET_XPUB: &str = "tpubDDDa5znrsZrYc3yVHe1iGrmsdrfSELKXK9AkkJL9LNQB2FwTbgtZBdVEunSv5qdLADWyTDXcA5scsjGBjPGsrWmxHuanS6nH5iRh3uZ4Uj5";
 
 // Mainnet XPUB for network mismatch test
-const MAINNET_XPUB: &str =
-    "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
+const MAINNET_XPUB: &str = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
 
-/// Test helper to create test application with self-hosted mode
-/// Returns (router, temp_dir) - temp_dir must be kept alive for test duration
+/// Builds a self-hosted app with a session for the built-in admin.
+/// The returned `TempDir` owns the database and must outlive the test.
 async fn create_test_app() -> (axum::Router, TempDir) {
     let (router, temp_dir, _app_services) = create_test_app_with_services().await;
     (router, temp_dir)
@@ -46,78 +42,19 @@ async fn create_test_app() -> (axum::Router, TempDir) {
 
 async fn create_test_app_with_services() -> (axum::Router, TempDir, Arc<AppServices>) {
     let temp_dir = tempdir().unwrap();
-    let temp_path = temp_dir.path().to_str().unwrap();
-    let test_db_path = format!("{}/test_metadata.sqlite", temp_path);
-
-    // Create test config with self-hosted mode
-    let test_config = AppConfig::new_for_test(
-        NetworkConfig::Regtest,
-        Some("tcp://127.0.0.1:50001".to_string()),
-        "127.0.0.1:3000".to_string(),
-        temp_path.to_string(),
+    let config = test_config(
+        temp_dir.path(),
         OperatingMode::SelfHosted,
         None,
-        Some(TEST_SELF_HOSTED_JWT_SECRET.to_string()),
+        Some(TEST_SELF_HOSTED_JWT_SECRET),
     );
-
-    let (event_tx, _event_rx) =
-        broadcast::channel::<canary::metadata::TransactionNotification>(100);
-    let _current_block_header = Arc::new(Mutex::new(None::<canary::electrum::BlockHeader>));
-
-    let wallet_manager = Arc::new(
-        WalletManager::new(
-            event_tx.clone(),
-            temp_path.into(),
-            &test_db_path,
-            bdk_wallet::bitcoin::Network::Regtest,
-            "tcp://127.0.0.1:50001", // Test electrum (not connected)
-            &test_config,
-        )
-        .await,
-    );
-
-    // Create AppServices for non-blocking architecture
-    let app_services = {
-        let electrum_client = wallet_manager.get_electrum_client().await;
-        let wallet_creation_service = WalletCreationService::new(
-            wallet_manager.wallet_dir.clone(),
-            wallet_manager.metadata_db.clone(),
-            electrum_client,
-            wallet_manager.get_network(),
-            wallet_manager.clone(),
-        );
-        Arc::new(AppServices {
-            metadata_db: wallet_manager.metadata_db.clone(),
-            wallet_creation_service,
-        })
-    };
-
-    create_session_for_user(&app_services, "foss-user", "admin@local", true).await;
-
-    let notification_manager = Arc::new(Mutex::new(NotificationManager::new()));
-    let stripe_billing = None;
-    // Use mock electrum manager that reports as connected (for testing without real server)
-    let electrum_manager = Some(Arc::new(ElectrumClientManager::new_mock_connected()));
-
-    let router = create_router_with_services(
-        app_services.clone(),
-        notification_manager,
-        stripe_billing,
-        test_config,
-        electrum_manager,
-    );
-
-    (router, temp_dir, app_services)
-}
-
-/// Helper to parse response body as JSON
-async fn body_to_json(body: Body) -> Value {
-    let bytes = body.collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).unwrap()
+    let test_app = TestApp::new(temp_dir, config, true).await;
+    create_self_hosted_admin_session(&test_app.app_services, TEST_SELF_HOSTED_JWT_SECRET).await;
+    (test_app.router, test_app.temp_dir, test_app.app_services)
 }
 
 fn authorized_request(request: Request<Body>) -> Request<Body> {
-    authorized_request_for_user(request, "foss-user", "admin@local", true)
+    authorized_request_for_user(request, SELF_HOSTED_USER_ID, SELF_HOSTED_ADMIN_EMAIL, true)
 }
 
 fn authorized_request_for_user(
@@ -126,49 +63,12 @@ fn authorized_request_for_user(
     email: &str,
     is_admin: bool,
 ) -> Request<Body> {
-    let token = test_token_for_user(user_id, email, is_admin);
+    let token = test_token(TEST_SELF_HOSTED_JWT_SECRET, user_id, email, is_admin);
     let (mut parts, body) = request.into_parts();
     parts
         .headers
-        .insert(AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
+        .insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
     Request::from_parts(parts, body)
-}
-
-fn test_token_for_user(user_id: &str, email: &str, is_admin: bool) -> String {
-    let claims = Claims {
-        sub: user_id.to_string(),
-        email: email.to_string(),
-        is_admin,
-        is_demo: false,
-        exp: 4_102_444_800,
-        iat: 1_700_000_000,
-        jti: format!("test-{user_id}-{email}-{is_admin}"),
-    };
-
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(TEST_SELF_HOSTED_JWT_SECRET.as_ref()),
-    )
-    .unwrap()
-}
-
-async fn create_session_for_user(
-    app_services: &AppServices,
-    user_id: &str,
-    email: &str,
-    is_admin: bool,
-) {
-    let token = test_token_for_user(user_id, email, is_admin);
-    app_services
-        .metadata_db
-        .create_session(
-            user_id,
-            &AuthService::hash_token(&token),
-            chrono::Utc::now() + chrono::Duration::days(7),
-        )
-        .await
-        .unwrap();
 }
 
 // =============================================================================
@@ -215,7 +115,7 @@ async fn test_create_wallet_success() {
 #[tokio::test]
 async fn test_create_wallet_accepts_wrapped_sparrow_descriptor() {
     let (app, _temp_dir) = create_test_app().await;
-    let wrapped = format!("wpkh(\n  {}\n  /<0;1>/*\n)", VALID_TESTNET_XPUB);
+    let wrapped = format!("wpkh(\n  {VALID_TESTNET_XPUB}\n  /<0;1>/*\n)");
 
     let request = Request::builder()
         .uri("/api/wallets")
@@ -521,8 +421,7 @@ async fn test_create_wallet_network_mismatch() {
     let error = body["error"].as_str().unwrap();
     assert!(
         error.contains("mainnet") || error.contains("network"),
-        "Error should mention network mismatch: {}",
-        error
+        "Error should mention network mismatch: {error}"
     );
 }
 
@@ -766,10 +665,12 @@ async fn test_create_wallet_rejects_hardened_derivation_after_xpub_before_insert
         body["error_code"].as_str().unwrap(),
         "invalid_descriptor_hardened_derivation"
     );
-    assert!(body["error"]
-        .as_str()
-        .unwrap()
-        .contains("hardened account paths must be before the xpub"));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("hardened account paths must be before the xpub")
+    );
 
     let wallets = app_services
         .metadata_db
@@ -813,8 +714,7 @@ async fn test_create_wallet_xpub_fresh_no_script_type() {
     let error = body["error"].as_str().unwrap();
     assert!(
         error.contains("script_type") || error.contains("Script type"),
-        "Error should mention script_type requirement: {}",
-        error
+        "Error should mention script_type requirement: {error}"
     );
 }
 
@@ -851,8 +751,7 @@ async fn test_create_wallet_custom_stop_gap_without_script_type() {
         error.to_lowercase().contains("script")
             || error.to_lowercase().contains("stop_gap")
             || error.to_lowercase().contains("stop gap"),
-        "Error should mention script_type or stop_gap requirement: {}",
-        error
+        "Error should mention script_type or stop_gap requirement: {error}"
     );
 }
 
@@ -955,7 +854,7 @@ async fn test_get_wallet_success() {
 
     // Get wallet by checksum
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}", checksum))
+        .uri(format!("/api/wallets/{checksum}"))
         .body(Body::empty())
         .unwrap();
 
@@ -1021,7 +920,7 @@ async fn test_get_wallet_detail_success() {
 
     // Get wallet detail
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}/detail", checksum))
+        .uri(format!("/api/wallets/{checksum}/detail"))
         .body(Body::empty())
         .unwrap();
 
@@ -1069,7 +968,7 @@ async fn test_get_wallet_detail_returns_pagination_metadata() {
     let checksum = body["wallet"]["checksum"].as_str().unwrap().to_string();
     app_services
         .metadata_db
-        .update_wallet_status(&checksum, "ready")
+        .update_wallet_status(&checksum, WalletStatus::Ready)
         .await
         .unwrap();
 
@@ -1080,13 +979,13 @@ async fn test_get_wallet_detail_returns_pagination_metadata() {
                 txid: txid.to_string(),
                 wallet_checksum: checksum.clone(),
                 transaction_type: EventType::Receive,
-                amount_sats: 1_000 + offset as i64,
+                amount_sats: 1_000 + i64::try_from(offset).unwrap(),
                 fee_sats: None,
-                block_height: Some(100 + offset as u32),
+                block_height: Some(100 + u32::try_from(offset).unwrap()),
                 first_seen_at: 1_000 + offset as u64,
                 confirmed_at: Some(1_000 + offset as u64),
                 parent_txid: None,
-                transaction_status: "confirmed".to_string(),
+                transaction_status: TransactionStatus::Confirmed,
                 replaced_by_txid: None,
                 replaced_at: None,
             })
@@ -1095,7 +994,7 @@ async fn test_get_wallet_detail_returns_pagination_metadata() {
     }
 
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}/detail?page_size=1", checksum))
+        .uri(format!("/api/wallets/{checksum}/detail?page_size=1"))
         .body(Body::empty())
         .unwrap();
 
@@ -1177,8 +1076,7 @@ async fn test_get_wallet_detail_rejects_out_of_range_cursor_timestamp() {
 
     let request = Request::builder()
         .uri(format!(
-            "/api/wallets/nonexistent_checksum/detail?cursor={}",
-            cursor
+            "/api/wallets/nonexistent_checksum/detail?cursor={cursor}"
         ))
         .body(Body::empty())
         .unwrap();
@@ -1202,8 +1100,7 @@ async fn test_get_wallet_detail_rejects_combined_cursor_and_since_timestamp() {
 
     let request = Request::builder()
         .uri(format!(
-            "/api/wallets/nonexistent_checksum/detail?cursor={}&since_timestamp=1",
-            cursor
+            "/api/wallets/nonexistent_checksum/detail?cursor={cursor}&since_timestamp=1"
         ))
         .body(Body::empty())
         .unwrap();
@@ -1220,7 +1117,7 @@ async fn test_get_wallet_detail_rejects_combined_cursor_and_since_timestamp() {
 async fn test_get_wallet_detail_omits_notification_status_and_endpoint_loads_it() {
     let (app, temp_dir, app_services) = create_test_app_with_services().await;
     let temp_path = temp_dir.path().to_str().unwrap();
-    let test_db_path = format!("{}/test_metadata.sqlite", temp_path);
+    let test_db_path = format!("{temp_path}/test_metadata.sqlite");
 
     let request = Request::builder()
         .uri("/api/wallets")
@@ -1246,7 +1143,7 @@ async fn test_get_wallet_detail_omits_notification_status_and_endpoint_loads_it(
 
     app_services
         .metadata_db
-        .update_wallet_status(checksum, "ready")
+        .update_wallet_status(checksum, WalletStatus::Ready)
         .await
         .unwrap();
     app_services
@@ -1261,7 +1158,7 @@ async fn test_get_wallet_detail_omits_notification_status_and_endpoint_loads_it(
             first_seen_at: 1_740_000_000,
             confirmed_at: Some(1_740_000_060),
             parent_txid: None,
-            transaction_status: "confirmed".to_string(),
+            transaction_status: TransactionStatus::Confirmed,
             replaced_by_txid: None,
             replaced_at: None,
         })
@@ -1279,7 +1176,7 @@ async fn test_get_wallet_detail_omits_notification_status_and_endpoint_loads_it(
     }
 
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}/detail", checksum))
+        .uri(format!("/api/wallets/{checksum}/detail"))
         .body(Body::empty())
         .unwrap();
     let response = app
@@ -1411,7 +1308,7 @@ async fn test_get_transaction_notifications_forbidden_for_non_owner() {
             first_seen_at: 1_740_000_000,
             confirmed_at: None,
             parent_txid: None,
-            transaction_status: "pending".to_string(),
+            transaction_status: TransactionStatus::Pending,
             replaced_by_txid: None,
             replaced_at: None,
         })
@@ -1424,7 +1321,14 @@ async fn test_get_transaction_notifications_forbidden_for_non_owner() {
         .create_user(other_email, "hash", Some("Other User"), true, None, None)
         .await
         .unwrap();
-    create_session_for_user(&app_services, &other_user_id, other_email, false).await;
+    create_session_for_user(
+        &app_services,
+        TEST_SELF_HOSTED_JWT_SECRET,
+        &other_user_id,
+        other_email,
+        false,
+    )
+    .await;
 
     let request = Request::builder()
         .uri(format!(
@@ -1453,14 +1357,21 @@ async fn test_get_transaction_notifications_forbidden_for_non_owner() {
 async fn test_get_transaction_notifications_success_for_non_admin_owner() {
     let (app, temp_dir, app_services) = create_test_app_with_services().await;
     let temp_path = temp_dir.path().to_str().unwrap();
-    let test_db_path = format!("{}/test_metadata.sqlite", temp_path);
+    let test_db_path = format!("{temp_path}/test_metadata.sqlite");
     let owner_email = "owner@example.com";
     let owner_user_id = app_services
         .metadata_db
         .create_user(owner_email, "hash", Some("Owner User"), true, None, None)
         .await
         .unwrap();
-    create_session_for_user(&app_services, &owner_user_id, owner_email, false).await;
+    create_session_for_user(
+        &app_services,
+        TEST_SELF_HOSTED_JWT_SECRET,
+        &owner_user_id,
+        owner_email,
+        false,
+    )
+    .await;
 
     let request = Request::builder()
         .uri("/api/wallets")
@@ -1501,7 +1412,7 @@ async fn test_get_transaction_notifications_success_for_non_admin_owner() {
             first_seen_at: 1_740_000_000,
             confirmed_at: Some(1_740_000_060),
             parent_txid: None,
-            transaction_status: "confirmed".to_string(),
+            transaction_status: TransactionStatus::Confirmed,
             replaced_by_txid: None,
             replaced_at: None,
         })
@@ -1577,7 +1488,7 @@ async fn test_update_wallet_success() {
 
     // Update wallet name
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}", checksum))
+        .uri(format!("/api/wallets/{checksum}"))
         .method("PUT")
         .header("content-type", "application/json")
         .body(Body::from(
@@ -1597,7 +1508,7 @@ async fn test_update_wallet_success() {
 
     // Verify the update
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}", checksum))
+        .uri(format!("/api/wallets/{checksum}"))
         .body(Body::empty())
         .unwrap();
 
@@ -1638,7 +1549,7 @@ async fn test_update_wallet_empty_name() {
 
     // Try to update with empty name
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}", checksum))
+        .uri(format!("/api/wallets/{checksum}"))
         .method("PUT")
         .header("content-type", "application/json")
         .body(Body::from(
@@ -1689,6 +1600,8 @@ async fn test_update_wallet_not_found() {
 
 #[tokio::test]
 async fn test_delete_wallet_success() {
+    const MAX_ATTEMPTS: usize = 20;
+    const RETRY_DELAY: tokio::time::Duration = tokio::time::Duration::from_millis(100);
     let (app, _temp_dir) = create_test_app().await;
 
     // Create a wallet
@@ -1717,7 +1630,7 @@ async fn test_delete_wallet_success() {
 
     // Delete the wallet (soft delete)
     let request = Request::builder()
-        .uri(format!("/api/wallets/{}", checksum))
+        .uri(format!("/api/wallets/{checksum}"))
         .method("DELETE")
         .body(Body::empty())
         .unwrap();
@@ -1741,13 +1654,11 @@ async fn test_delete_wallet_success() {
     tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
     // Use retry loop to handle potential async timing issues in CI environments
-    const MAX_ATTEMPTS: usize = 20;
-    const RETRY_DELAY: tokio::time::Duration = tokio::time::Duration::from_millis(100);
-    let mut wallet_status = String::new();
+    let mut wallet_status = None;
 
     for attempt in 1..=MAX_ATTEMPTS {
         let request = Request::builder()
-            .uri(format!("/api/wallets/{}", checksum))
+            .uri(format!("/api/wallets/{checksum}"))
             .body(Body::empty())
             .unwrap();
 
@@ -1764,9 +1675,9 @@ async fn test_delete_wallet_success() {
 
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let wallet: WalletMetadata = serde_json::from_slice(&bytes).unwrap();
-        wallet_status = wallet.status.clone();
+        wallet_status = Some(wallet.status);
 
-        if wallet_status == "deleted" {
+        if wallet_status == Some(WalletStatus::Deleted) {
             break;
         }
 
@@ -1777,7 +1688,8 @@ async fn test_delete_wallet_success() {
     }
 
     assert_eq!(
-        wallet_status, "deleted",
+        wallet_status,
+        Some(WalletStatus::Deleted),
         "Soft deleted wallet should have status: 'deleted'"
     );
 }
@@ -1812,11 +1724,11 @@ fn derive_regtest_address(script_type: &str, index: u32) -> String {
     let tpub = VALID_TESTNET_XPUB;
 
     let desc_str = match script_type {
-        "p2pkh" => format!("pkh({}/0/*)", tpub),
-        "p2sh" => format!("sh(wpkh({}/0/*))", tpub),
-        "p2wpkh" => format!("wpkh({}/0/*)", tpub),
-        "p2tr" => format!("tr({}/0/*)", tpub),
-        _ => panic!("unsupported script type: {}", script_type),
+        "p2pkh" => format!("pkh({tpub}/0/*)"),
+        "p2sh" => format!("sh(wpkh({tpub}/0/*))"),
+        "p2wpkh" => format!("wpkh({tpub}/0/*)"),
+        "p2tr" => format!("tr({tpub}/0/*)"),
+        _ => panic!("unsupported script type: {script_type}"),
     };
 
     let desc: Descriptor<DescriptorPublicKey> = desc_str.parse().unwrap();
@@ -2021,8 +1933,7 @@ async fn test_create_address_wallet_duplicate_address() {
     let error = body["error"].as_str().unwrap();
     assert!(
         error.contains("already being watched"),
-        "Error should mention address is already being watched: {}",
-        error
+        "Error should mention address is already being watched: {error}"
     );
 }
 
@@ -2058,8 +1969,7 @@ async fn test_create_address_wallet_network_mismatch() {
     let error = body["error"].as_str().unwrap();
     assert!(
         error.contains("regtest") || error.contains("network"),
-        "Error should mention network mismatch: {}",
-        error
+        "Error should mention network mismatch: {error}"
     );
 }
 
@@ -2105,7 +2015,7 @@ async fn test_import_bip329_skips_unlabeled_records_without_clearing() {
                 first_seen_at: 1_000,
                 confirmed_at: Some(1_000),
                 parent_txid: None,
-                transaction_status: "confirmed".to_string(),
+                transaction_status: TransactionStatus::Confirmed,
                 replaced_by_txid: None,
                 replaced_at: None,
             })
@@ -2148,12 +2058,16 @@ async fn test_import_bip329_skips_unlabeled_records_without_clearing() {
         .await
         .unwrap();
     assert_eq!(labels.len(), 2);
-    assert!(labels
-        .iter()
-        .any(|label| { label.reference == labeled_txid && label.label == "keep me" }));
-    assert!(labels
-        .iter()
-        .any(|label| { label.reference == other_txid && label.label == "coffee" }));
+    assert!(
+        labels
+            .iter()
+            .any(|label| { label.reference == labeled_txid && label.label == "keep me" })
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| { label.reference == other_txid && label.label == "coffee" })
+    );
 
     let request = Request::builder()
         .uri(format!("/api/wallets/{checksum}/labels"))
@@ -2173,7 +2087,9 @@ async fn test_import_bip329_skips_unlabeled_records_without_clearing() {
         .get_transaction_labels(&checksum)
         .await
         .unwrap();
-    assert!(labels
-        .iter()
-        .any(|label| { label.reference == labeled_txid && label.label == "keep me" }));
+    assert!(
+        labels
+            .iter()
+            .any(|label| { label.reference == labeled_txid && label.label == "keep me" })
+    );
 }

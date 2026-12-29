@@ -33,7 +33,7 @@ echo ""
 # Define all system tests
 TESTS=(
     "two_stage_send_scenarios"
-    # "high_index_scanning"  # TODO: Skipped - test hangs during deep scanning at index 250 (see tasks/fix-high-index-scanning-test-hang.md)
+    # "high_index_scanning"  # Skipped: hangs during deep scanning at index 250 (#633)
     "advanced_transactions"
     "mined_directly_scenarios"
     "transaction_timestamp_scenarios"
@@ -55,7 +55,7 @@ for test in "${TESTS[@]}"; do
     echo -e "${YELLOW}▶ Running: ${test}${NC}"
     echo "----------------------------------------"
 
-    if cargo test --test "$test" -- --ignored --test-threads=1 $NOCAPTURE; then
+    if cargo test --features system-tests --test "$test" -- --ignored --test-threads=1 $NOCAPTURE; then
         echo -e "${GREEN}✅ PASSED: ${test}${NC}"
         PASSED=$((PASSED + 1))
     else

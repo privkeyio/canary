@@ -6,7 +6,6 @@ WORKDIR /app
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
     pkg-config \
-    libssl-dev \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -34,18 +33,24 @@ WORKDIR /app
 # (3 critical); the fix lives only in bookworm-security, not in any base tag.
 # When Debian publishes a later revision the mirror drops this one and the build
 # fails loudly, which is the point: bump the pin and re-run the container scan.
+# The libpam, libzstd1 and zlib1g security fixes are pinned the same way.
 # ca-certificates is pinned for the same reason: 20250419~deb12u2 is the first
 # bookworm revision that drops emSign ECC Root CA - G3, which Mozilla removed
 # after a key compromise, along with AAA Certificate Services, which Debian
 # blacklisted in the same update. Earlier revisions trust them, and reqwest
-# (native-tls) and the Nostr relays read this store. Pinning also busts any cached layer built before that revision.
+# and the Nostr relays read this store. Pinning also busts any cached layer built before that revision.
 RUN apt-get update && apt-get install -y --only-upgrade \
     perl-base=5.36.0-7+deb12u4 \
     && apt-get install -y \
     ca-certificates=20250419~deb12u2 \
-    libssl3 \
+    libpam-modules=1.5.2-6+deb12u3 \
+    libpam-modules-bin=1.5.2-6+deb12u3 \
+    libpam-runtime=1.5.2-6+deb12u3 \
+    libpam0g=1.5.2-6+deb12u3 \
     libpcre2-8-0 \
+    libzstd1=1.5.4+dfsg2-5+deb12u1 \
     perl-base \
+    zlib1g=1:1.2.13.dfsg-1+deb12u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the Rust binary from builder stage

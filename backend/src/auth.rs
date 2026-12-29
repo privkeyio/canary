@@ -1,39 +1,51 @@
+//! Account authentication: argon2 password hashing, JWT session tokens, email
+//! verification and password reset, and email and SMS contact one-time codes.
+//!
+//! Also holds the auth request and response bodies and the development test accounts.
+
+use crate::config::AppConfig;
 use crate::email_service::EmailService;
 use crate::metadata::MetadataDb;
 use crate::metadata::TwilioConfig;
-use anyhow::{anyhow, Result};
+use anyhow::{Context as _, Result, anyhow};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
-use base64::{engine::general_purpose, Engine as _};
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use base64::{Engine as _, engine::general_purpose};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// Load Twilio configuration from environment variables
-pub fn load_twilio_config_from_env() -> Result<TwilioConfig> {
-    if crate::config::AppConfig::restore_drill_enabled() {
+/// Twilio credentials for contact verification, or which one is missing.
+pub fn twilio_verify_config(config: &AppConfig) -> Result<TwilioConfig> {
+    if config.is_restore_drill() {
         return Err(anyhow!("Twilio is disabled during restore drills"));
     }
-    let account_sid =
-        std::env::var("TWILIO_ACCOUNT_SID").map_err(|_| anyhow!("TWILIO_ACCOUNT_SID not set"))?;
+    let twilio = config.twilio();
+    let account_sid = twilio
+        .account_sid
+        .clone()
+        .ok_or_else(|| anyhow!("TWILIO_ACCOUNT_SID not set"))?;
 
-    let auth_token =
-        std::env::var("TWILIO_AUTH_TOKEN").map_err(|_| anyhow!("TWILIO_AUTH_TOKEN not set"))?;
+    let auth_token = twilio
+        .auth_token
+        .as_ref()
+        .map(|token| token.expose().to_string())
+        .ok_or_else(|| anyhow!("TWILIO_AUTH_TOKEN not set"))?;
 
-    let sender_id =
-        std::env::var("TWILIO_SENDER_ID").map_err(|_| anyhow!("TWILIO_SENDER_ID not set"))?;
-
-    let verify_service_sid = std::env::var("TWILIO_VERIFY_SERVICE_SID").ok();
+    let sender_id = twilio
+        .sender_id
+        .clone()
+        .ok_or_else(|| anyhow!("TWILIO_SENDER_ID not set"))?;
 
     Ok(TwilioConfig {
         id: None,
         account_sid,
         auth_token,
         sender_id,
-        verify_service_sid,
+        verify_service_sid: twilio.verify_service_sid.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
     })
 }
@@ -153,12 +165,15 @@ pub struct UpdateUserPreferencesRequest {
     pub ntfy_server_url: Option<String>,
     /// Access token for ntfy Bearer authentication (mutually exclusive with username/password)
     pub ntfy_access_token: Option<String>,
-    /// Username for ntfy Basic authentication (requires ntfy_password)
+    /// Username for ntfy Basic authentication (requires `ntfy_password`)
     pub ntfy_username: Option<String>,
-    /// Password for ntfy Basic authentication (requires ntfy_username)
+    /// Password for ntfy Basic authentication (requires `ntfy_username`)
     pub ntfy_password: Option<String>,
 }
-
+#[expect(
+    clippy::option_option,
+    reason = "distinguishes an absent field from an explicit null that clears the preference"
+)]
 fn deserialize_optional_tx_explorer_id_update<'de, D>(
     deserializer: D,
 ) -> Result<Option<Option<String>>, D::Error>
@@ -205,14 +220,25 @@ static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
         .to_string()
 });
 
+/// Runs CPU-heavy Argon2 work on the blocking thread pool.
+async fn run_password_task<T, F>(task: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .context("Password hashing task failed")?
+}
+
 pub struct AuthService {
     jwt_secret: String,
     client: Client,
-    pub email_service: Option<EmailService>,
+    pub email_service: Option<Arc<EmailService>>,
 }
 
 impl AuthService {
-    pub fn new(jwt_secret: String, email_service: Option<EmailService>) -> Self {
+    pub fn new(jwt_secret: String, email_service: Option<Arc<EmailService>>) -> Self {
         Self {
             jwt_secret,
             client: Client::new(),
@@ -220,18 +246,18 @@ impl AuthService {
         }
     }
 
-    pub fn hash_password(&self, password: &str) -> Result<String> {
+    pub fn hash_password(password: &str) -> Result<String> {
         let argon2 = Argon2::default();
         let password_hash = argon2
             .hash_password(password.as_bytes())
-            .map_err(|e| anyhow!("Failed to hash password: {}", e))?
+            .map_err(|e| anyhow!("Failed to hash password: {e}"))?
             .to_string();
         Ok(password_hash)
     }
 
-    pub fn verify_password(&self, password: &str, password_hash: &str) -> Result<bool> {
-        let parsed_hash = PasswordHash::new(password_hash)
-            .map_err(|e| anyhow!("Invalid password hash: {}", e))?;
+    pub fn verify_password(password: &str, password_hash: &str) -> Result<bool> {
+        let parsed_hash =
+            PasswordHash::new(password_hash).map_err(|e| anyhow!("Invalid password hash: {e}"))?;
 
         match Argon2::default().verify_password(password.as_bytes(), &parsed_hash) {
             Ok(()) => Ok(true),
@@ -241,13 +267,50 @@ impl AuthService {
 
     pub fn verify_dummy_password(password: &str) -> Result<bool> {
         let parsed_hash = PasswordHash::new(&DUMMY_PASSWORD_HASH)
-            .map_err(|e| anyhow!("Invalid dummy password hash: {}", e))?;
+            .map_err(|e| anyhow!("Invalid dummy password hash: {e}"))?;
         Ok(Argon2::default()
             .verify_password(password.as_bytes(), &parsed_hash)
             .is_ok())
     }
 
-    pub fn generate_verification_token(&self) -> String {
+    /// Hashes `password` with Argon2 on the blocking thread pool.
+    ///
+    /// Argon2 takes tens of milliseconds by design, which would stall an async
+    /// worker thread if run inline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if hashing fails or the blocking task panics.
+    pub async fn hash_password_async(password: &str) -> Result<String> {
+        let password = password.to_owned();
+        run_password_task(move || Self::hash_password(&password)).await
+    }
+
+    /// Checks `password` against a stored Argon2 hash on the blocking thread pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `password_hash` is not a valid PHC string or the
+    /// blocking task panics.
+    pub async fn verify_password_async(password: &str, password_hash: &str) -> Result<bool> {
+        let password = password.to_owned();
+        let password_hash = password_hash.to_owned();
+        run_password_task(move || Self::verify_password(&password, &password_hash)).await
+    }
+
+    /// Runs a dummy Argon2 verification on the blocking thread pool, so a login
+    /// for an unknown account costs the same time as one for a real account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dummy hash cannot be parsed or the blocking task
+    /// panics.
+    pub async fn verify_dummy_password_async(password: &str) -> Result<bool> {
+        let password = password.to_owned();
+        run_password_task(move || Self::verify_dummy_password(&password)).await
+    }
+
+    pub fn generate_verification_token() -> String {
         Uuid::new_v4().to_string()
     }
 
@@ -295,11 +358,11 @@ impl AuthService {
         }
     }
 
-    pub fn is_dev_test_email(&self, email: &str) -> bool {
+    pub fn is_dev_test_email(email: &str) -> bool {
         DEV_MODE && DEV_TEST_EMAILS.contains(&email)
     }
 
-    pub fn get_dev_test_password(&self) -> &'static str {
+    pub fn get_dev_test_password() -> &'static str {
         DEV_TEST_PASSWORD
     }
 
@@ -315,10 +378,8 @@ impl AuthService {
             .as_ref()
             .ok_or_else(|| anyhow!("Twilio Verify service SID not configured"))?;
 
-        let url = format!(
-            "https://verify.twilio.com/v2/Services/{}/Verifications",
-            verify_service_sid
-        );
+        let url =
+            format!("https://verify.twilio.com/v2/Services/{verify_service_sid}/Verifications");
 
         let auth_string = format!("{}:{}", twilio_config.account_sid, twilio_config.auth_token);
         let auth_header = format!("Basic {}", general_purpose::STANDARD.encode(auth_string));
@@ -335,7 +396,7 @@ impl AuthService {
 
         if !response.status().is_success() {
             let error_text = response.text().await?;
-            return Err(anyhow!("Failed to send OTP: {}", error_text));
+            return Err(anyhow!("Failed to send OTP: {error_text}"));
         }
 
         Ok(())
@@ -353,10 +414,8 @@ impl AuthService {
             .as_ref()
             .ok_or_else(|| anyhow!("Twilio Verify service SID not configured"))?;
 
-        let url = format!(
-            "https://verify.twilio.com/v2/Services/{}/VerificationCheck",
-            verify_service_sid
-        );
+        let url =
+            format!("https://verify.twilio.com/v2/Services/{verify_service_sid}/VerificationCheck");
 
         let auth_string = format!("{}:{}", twilio_config.account_sid, twilio_config.auth_token);
         let auth_header = format!("Basic {}", general_purpose::STANDARD.encode(auth_string));
@@ -404,8 +463,7 @@ impl AuthService {
         let Ok(stored_hash) = hex::decode(stored_code) else {
             return false;
         };
-        type HmacSha256 = Hmac<Sha256>;
-        let Ok(mut mac) = HmacSha256::new_from_slice(self.jwt_secret.as_bytes()) else {
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.jwt_secret.as_bytes()) else {
             return false;
         };
         mac.update(provided_code.as_bytes());
@@ -423,7 +481,7 @@ impl AuthService {
     }
 
     // Check if email matches current user's account email (skip verification if same)
-    pub fn should_skip_email_verification(&self, contact_email: &str, user_email: &str) -> bool {
+    pub fn should_skip_email_verification(contact_email: &str, user_email: &str) -> bool {
         contact_email.to_lowercase() == user_email.to_lowercase()
     }
 
@@ -434,7 +492,7 @@ impl AuthService {
         is_admin: bool,
         is_demo: bool,
     ) -> Result<String> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as usize;
+        let now = usize::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
 
         // Generate unique JWT ID using nanosecond timestamp to prevent token collision
         let jti = SystemTime::now()
@@ -480,7 +538,6 @@ impl AuthService {
 
 /// Authenticate user from either a cookie token or Authorization header
 /// Cookie token takes precedence over Authorization header for security
-#[allow(dead_code)]
 pub async fn authenticate_user(
     metadata_db: &MetadataDb,
     auth_header: Option<&str>,

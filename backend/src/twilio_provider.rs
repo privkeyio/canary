@@ -1,12 +1,14 @@
+//! Twilio SMS notification provider, sending through the Twilio Messages API.
+
 use crate::message_formatter::MessageFormatter;
 use crate::metadata::{
     Contact, Language, NotificationMethod, ProviderType, TransactionNotification,
 };
 use crate::notifications::{
-    notification_methods_for_provider, NotificationProvider, NotificationResult, ProviderInfo,
+    NotificationProvider, NotificationResult, ProviderInfo, notification_methods_for_provider,
 };
 use async_trait::async_trait;
-use base64::{engine::general_purpose, Engine as _};
+use base64::{Engine as _, engine::general_purpose};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::json;
@@ -28,18 +30,17 @@ pub struct TwilioConfig {
 }
 
 impl TwilioConfig {
-    pub fn from_env() -> Option<Self> {
-        if crate::config::AppConfig::restore_drill_enabled() {
+    /// SMS credentials, unless they are incomplete or a restore drill is running.
+    pub fn from_config(config: &crate::config::AppConfig) -> Option<Self> {
+        if config.is_restore_drill() {
             return None;
         }
-        let account_sid = std::env::var("TWILIO_ACCOUNT_SID").ok()?;
-        let auth_token = std::env::var("TWILIO_AUTH_TOKEN").ok()?;
-        let sender_id = std::env::var("TWILIO_SENDER_ID").ok()?;
+        let (account_sid, auth_token, sender_id) = config.twilio().sms_credentials()?;
 
         Some(Self {
-            account_sid,
-            auth_token,
-            sender_id,
+            account_sid: account_sid.to_string(),
+            auth_token: auth_token.to_string(),
+            sender_id: sender_id.to_string(),
         })
     }
 }
@@ -57,9 +58,9 @@ impl TwilioProvider {
         }
     }
 
-    pub fn from_env() -> Option<Self> {
-        let config = TwilioConfig::from_env()?;
-        Some(Self::new(config))
+    /// Builds the provider when Twilio SMS is configured.
+    pub fn from_config(config: &crate::config::AppConfig) -> Option<Self> {
+        Some(Self::new(TwilioConfig::from_config(config)?))
     }
 
     async fn send_sms(&self, phone_number: &str, message: &str) -> NotificationResult {
@@ -72,7 +73,7 @@ impl TwilioProvider {
 
         let sms_request = TwilioSmsRequest {
             to: phone_number.to_string(),
-            from: from_number.to_string(),
+            from: from_number.clone(),
             body: message.to_string(),
         };
 
@@ -99,7 +100,7 @@ impl TwilioProvider {
                             {
                                 json.get("sid")
                                     .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
+                                    .map(std::string::ToString::to_string)
                             } else {
                                 None
                             };
@@ -113,7 +114,7 @@ impl TwilioProvider {
                         Err(e) => NotificationResult {
                             success: false,
                             provider_id: None,
-                            error_message: Some(format!("Failed to read response: {}", e)),
+                            error_message: Some(format!("Failed to read response: {e}")),
                         },
                     }
                 } else {
@@ -122,14 +123,13 @@ impl TwilioProvider {
                         Ok(error_text) => NotificationResult {
                             success: false,
                             provider_id: None,
-                            error_message: Some(format!("HTTP {}: {}", status_code, error_text)),
+                            error_message: Some(format!("HTTP {status_code}: {error_text}")),
                         },
                         Err(e) => NotificationResult {
                             success: false,
                             provider_id: None,
                             error_message: Some(format!(
-                                "HTTP {} and failed to read error: {}",
-                                status_code, e
+                                "HTTP {status_code} and failed to read error: {e}"
                             )),
                         },
                     }
@@ -138,7 +138,7 @@ impl TwilioProvider {
             Err(e) => NotificationResult {
                 success: false,
                 provider_id: None,
-                error_message: Some(format!("Request failed: {}", e)),
+                error_message: Some(format!("Request failed: {e}")),
             },
         }
     }
@@ -164,7 +164,7 @@ impl NotificationProvider for TwilioProvider {
                 method.content_fields,
             );
             let message =
-                MessageFormatter::create_localized_filtered_message(&content, user_language);
+                MessageFormatter::create_localized_filtered_message(&content, *user_language);
             let result = self.send_sms(&method.notification_target, &message).await;
             results.push((method.clone(), result, message));
         }

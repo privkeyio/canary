@@ -1,8 +1,13 @@
+//! Transactional email through Resend: account verification, password reset,
+//! contact codes, registration and trial-ending notices, contact form submissions,
+//! and the marketing audience.
+
+use crate::config::AppConfig;
 use crate::email_queue;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use rand::RngExt;
-use resend_rs::types::{CreateContactOptions, CreateEmailBaseOptions};
 use resend_rs::Resend;
+use resend_rs::types::{CreateContactOptions, CreateEmailBaseOptions};
 use rust_i18n::t;
 
 // SDK errors may contain response bodies, recipient details or request URLs.
@@ -17,7 +22,7 @@ fn safe_provider_error(error: resend_rs::Error) -> anyhow::Error {
         }
         resend_rs::Error::Http(_) => anyhow!("Email provider transport failed"),
         resend_rs::Error::Parse(_) => anyhow!("Email provider returned an invalid response"),
-        _ => anyhow!("Email provider request failed"),
+        resend_rs::Error::RateLimit { .. } => anyhow!("Email provider request failed"),
     }
 }
 
@@ -36,27 +41,44 @@ pub struct EmailConfig {
     pub resend_from_email: String,
     pub resend_from_name: String,
     pub frontend_url: String,
+    /// Recipient of contact form submissions.
+    pub contact_form_email: Option<String>,
+    /// Resend audience that marketing opt-ins are added to.
+    pub audience_id: Option<String>,
 }
 
 impl EmailConfig {
-    pub fn from_env() -> Result<Self> {
-        if crate::config::AppConfig::restore_drill_enabled() {
+    /// Resolves the Resend settings, or explains which one is missing.
+    pub fn from_config(config: &AppConfig) -> Result<Self> {
+        if config.is_restore_drill() {
             return Err(anyhow!("Email is disabled during restore drills"));
         }
-        let resend_api_key = std::env::var("RESEND_API_KEY")
-            .map_err(|_| anyhow!("RESEND_API_KEY environment variable not set"))?;
-        let resend_from_email = std::env::var("RESEND_FROM_EMAIL")
-            .map_err(|_| anyhow!("RESEND_FROM_EMAIL environment variable not set"))?;
-        let resend_from_name =
-            std::env::var("RESEND_FROM_NAME").unwrap_or_else(|_| "Canary Wallet".to_string());
-        let frontend_url = std::env::var("FRONTEND_URL")
-            .map_err(|_| anyhow!("FRONTEND_URL environment variable not set"))?;
+        let email = config.email();
+        let resend_api_key = email
+            .resend_api_key
+            .as_ref()
+            .map(|key| key.expose().to_string())
+            .ok_or_else(|| anyhow!("RESEND_API_KEY environment variable not set"))?;
+        let resend_from_email = email
+            .resend_from_email
+            .clone()
+            .ok_or_else(|| anyhow!("RESEND_FROM_EMAIL environment variable not set"))?;
+        let resend_from_name = email
+            .resend_from_name
+            .clone()
+            .unwrap_or_else(|| "Canary Wallet".to_string());
+        let frontend_url = config
+            .frontend_url()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("FRONTEND_URL environment variable not set"))?;
 
         Ok(Self {
             resend_api_key,
             resend_from_email,
             resend_from_name,
             frontend_url,
+            contact_form_email: email.contact_form_email.clone(),
+            audience_id: email.resend_audience_id.clone(),
         })
     }
 }
@@ -73,9 +95,9 @@ impl EmailService {
         Self { config, resend }
     }
 
-    pub fn from_env() -> Result<Self> {
-        let config = EmailConfig::from_env()?;
-        Ok(Self::new(config))
+    /// Builds the service when email delivery is configured.
+    pub fn from_config(config: &AppConfig) -> Result<Self> {
+        Ok(Self::new(EmailConfig::from_config(config)?))
     }
 
     pub async fn send_email_verification(
@@ -152,20 +174,11 @@ impl EmailService {
                 </div>
             </body>
             </html>
-            "#,
-            subject = subject,
-            header = header,
-            greeting_html = greeting_html,
-            body_text = body_text,
-            verification_url = verification_url,
-            button_text = button_text,
-            link_fallback = link_fallback,
-            expiry_text = expiry_text,
-            footer = footer
+            "#
         );
 
         let text_body = format!(
-            r#"
+            r"
 {header}
 
 {greeting_text}
@@ -177,13 +190,7 @@ impl EmailService {
 {expiry_text}
 
 {footer}
-            "#,
-            header = header,
-            greeting_text = greeting_text,
-            body_text = body_text,
-            verification_url = verification_url,
-            expiry_text = expiry_text,
-            footer = footer
+            "
         );
 
         self.send_email(to_email, to_name, &subject, &html_body, &text_body)
@@ -264,20 +271,11 @@ impl EmailService {
                 </div>
             </body>
             </html>
-            "#,
-            subject = subject,
-            header = header,
-            greeting_html = greeting_html,
-            body_text = body_text,
-            reset_url = reset_url,
-            button_text = button_text,
-            link_fallback = link_fallback,
-            expiry_text = expiry_text,
-            footer = footer
+            "#
         );
 
         let text_body = format!(
-            r#"
+            r"
 {header}
 
 {greeting_text}
@@ -289,13 +287,7 @@ impl EmailService {
 {expiry_text}
 
 {footer}
-            "#,
-            header = header,
-            greeting_text = greeting_text,
-            body_text = body_text,
-            reset_url = reset_url,
-            expiry_text = expiry_text,
-            footer = footer
+            "
         );
 
         self.send_email(to_email, to_name, &subject, &html_body, &text_body)
@@ -305,7 +297,7 @@ impl EmailService {
     /// Generate a 6-digit OTP code for email verification
     pub fn generate_otp_code() -> String {
         let mut rng = rand::rng();
-        format!("{:06}", rng.random_range(100000..1000000))
+        format!("{:06}", rng.random_range(100_000..1_000_000))
     }
 
     /// Send OTP verification code via email for contact verification
@@ -370,18 +362,11 @@ impl EmailService {
                 </div>
             </body>
             </html>
-            "#,
-            subject = subject,
-            header = header,
-            greeting_html = greeting_html,
-            body_text = body_text,
-            otp_code = otp_code,
-            expiry_text = expiry_text,
-            footer = footer
+            "#
         );
 
         let text_body = format!(
-            r#"
+            r"
 Canary Wallet - {header}
 
 {greeting_text}
@@ -393,13 +378,7 @@ Your verification code is: {otp_code}
 {expiry_text}
 
 {footer}
-            "#,
-            header = header,
-            greeting_text = greeting_text,
-            body_text = body_text,
-            otp_code = otp_code,
-            expiry_text = expiry_text,
-            footer = footer
+            "
         );
 
         self.send_email(to_email, to_name, &subject, &html_body, &text_body)
@@ -486,20 +465,11 @@ Your verification code is: {otp_code}
                 </div>
             </body>
             </html>
-            "#,
-            subject = subject,
-            header = header,
-            greeting_html = greeting_html,
-            body_text = body_text,
-            security_note = security_note,
-            reset_url = reset_url,
-            button_text = button_text,
-            link_fallback = link_fallback,
-            footer = footer
+            "#
         );
 
         let text_body = format!(
-            r#"
+            r"
 {header}
 
 {greeting_text}
@@ -511,134 +481,7 @@ Your verification code is: {otp_code}
 {reset_url}
 
 {footer}
-            "#,
-            header = header,
-            greeting_text = greeting_text,
-            body_text = body_text,
-            security_note = security_note,
-            reset_url = reset_url,
-            footer = footer
-        );
-
-        self.send_email(to_email, to_name, &subject, &html_body, &text_body)
-            .await
-    }
-
-    /// Send account locked notification email
-    #[allow(dead_code)] // Account lockouts are replaced by per-IP throttling.
-    pub async fn send_account_locked(
-        &self,
-        to_email: &str,
-        to_name: &str,
-        lockout_minutes: i64,
-        language: &str,
-    ) -> Result<()> {
-        let reset_url = format!("{}/forgot-password", self.config.frontend_url);
-
-        // Escape name for HTML to prevent XSS
-        let safe_name = html_escape(to_name);
-
-        // Get translations using rust-i18n
-        let locale = language;
-        let subject = t!("auth_email.account_locked.subject", locale = locale).to_string();
-        let header = t!("auth_email.account_locked.header", locale = locale).to_string();
-        let greeting_html =
-            t!("common.greeting", locale = locale, to_name = &safe_name).to_string();
-        let greeting_text = t!("common.greeting", locale = locale, to_name = to_name).to_string();
-        let body_text = t!("auth_email.account_locked.body", locale = locale).to_string();
-        let unlock_text = t!(
-            "auth_email.account_locked.unlock_text",
-            locale = locale,
-            minutes = lockout_minutes
-        )
-        .to_string();
-        let security_warning = t!(
-            "auth_email.account_locked.security_warning",
-            locale = locale
-        )
-        .to_string();
-        let button_text = t!("auth_email.account_locked.button", locale = locale).to_string();
-        let footer = t!("common.footer", locale = locale).to_string();
-
-        let html_body = format!(
-            r#"
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="utf-8">
-                <title>{subject}</title>
-            </head>
-            <body style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-                <div style="text-align: center; margin-bottom: 30px;">
-                    <h1 style="color: #1f2937;">Canary Wallet</h1>
-                </div>
-
-                <div style="background-color: #fef2f2; padding: 20px; border-radius: 8px; margin-bottom: 20px; border-left: 4px solid #dc2626;">
-                    <h2 style="color: #991b1b; margin-top: 0;">{header}</h2>
-                    <p style="color: #4b5563; line-height: 1.6;">
-                        {greeting_html}
-                    </p>
-                    <p style="color: #4b5563; line-height: 1.6;">
-                        {body_text}
-                    </p>
-                    <p style="color: #4b5563; line-height: 1.6;">
-                        {unlock_text}
-                    </p>
-
-                    <div style="background-color: #fff; border-left: 4px solid #f59e0b; padding: 15px; margin: 20px 0;">
-                        <p style="color: #92400e; margin: 0;">
-                            ⚠️ {security_warning}
-                        </p>
-                    </div>
-
-                    <div style="text-align: center; margin: 30px 0;">
-                        <a href="{reset_url}"
-                           style="background-color: #dc2626; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: 500;">
-                            {button_text}
-                        </a>
-                    </div>
-                </div>
-
-                <div style="text-align: center; color: #6b7280; font-size: 12px; margin-top: 30px;">
-                    <p>{footer}</p>
-                </div>
-            </body>
-            </html>
-            "#,
-            subject = subject,
-            header = header,
-            greeting_html = greeting_html,
-            body_text = body_text,
-            unlock_text = unlock_text,
-            security_warning = security_warning,
-            reset_url = reset_url,
-            button_text = button_text,
-            footer = footer
-        );
-
-        let text_body = format!(
-            r#"
-{header}
-
-{greeting_text}
-
-{body_text}
-
-{unlock_text}
-
-⚠️ {security_warning}
-
-{reset_url}
-
-{footer}
-            "#,
-            header = header,
-            greeting_text = greeting_text,
-            body_text = body_text,
-            unlock_text = unlock_text,
-            security_warning = security_warning,
-            reset_url = reset_url,
-            footer = footer
+            "
         );
 
         self.send_email(to_email, to_name, &subject, &html_body, &text_body)
@@ -754,26 +597,11 @@ Your verification code is: {otp_code}
                 </div>
             </body>
             </html>
-            "#,
-            subject = subject,
-            header = header,
-            greeting_html = greeting_html,
-            body_text = body_text,
-            continue_text = continue_text,
-            what_happens_header = what_happens_header,
-            sync_stops = sync_stops,
-            notifications_stop = notifications_stop,
-            data_safe = data_safe,
-            billing_url = billing_url,
-            button_text = button_text,
-            choose_plan = choose_plan,
-            personal_plan = personal_plan,
-            team_plan = team_plan,
-            footer = footer
+            "#
         );
 
         let text_body = format!(
-            r#"
+            r"
 {header}
 
 {greeting_text}
@@ -794,20 +622,7 @@ Your verification code is: {otp_code}
 {billing_url}
 
 {footer}
-            "#,
-            header = header,
-            greeting_text = greeting_text,
-            body_text_plain = body_text_plain,
-            continue_text = continue_text,
-            what_happens_header = what_happens_header,
-            sync_stops = sync_stops,
-            notifications_stop = notifications_stop,
-            data_safe = data_safe,
-            choose_plan = choose_plan,
-            personal_plan = personal_plan,
-            team_plan = team_plan,
-            billing_url = billing_url,
-            footer = footer
+            "
         );
 
         let from = format!(
@@ -834,12 +649,12 @@ Your verification code is: {otp_code}
         from_email: &str,
         message: &str,
     ) -> Result<()> {
-        // Get the contact form recipient email from env
         // In cloud mode, this must be explicitly configured (no fallback)
-        let to_email = std::env::var("CONTACT_FORM_EMAIL")
-            .map_err(|_| anyhow!("CONTACT_FORM_EMAIL environment variable not set - required for contact form submissions"))?;
+        let to_email = self.config.contact_form_email.clone().ok_or_else(|| {
+            anyhow!("CONTACT_FORM_EMAIL environment variable not set - required for contact form submissions")
+        })?;
 
-        let subject = format!("Contact Form Submission from {}", from_email);
+        let subject = format!("Contact Form Submission from {from_email}");
 
         // Escape user-supplied content for HTML to prevent XSS
         let safe_from_email = html_escape(from_email);
@@ -875,13 +690,11 @@ Your verification code is: {otp_code}
                 </div>
             </body>
             </html>
-            "#,
-            safe_from_email = safe_from_email,
-            safe_message = safe_message
+            "#
         );
 
         let text_body = format!(
-            r#"
+            r"
 Canary Wallet Contact Form - New Message
 
 From: {from_email}
@@ -891,9 +704,7 @@ Message:
 
 ---
 This message was sent via the Canary Wallet contact form
-            "#,
-            from_email = from_email,
-            message = message
+            "
         );
 
         self.send_email_with_reply_to(
@@ -908,8 +719,11 @@ This message was sent via the Canary Wallet contact form
     }
 
     pub async fn add_to_marketing_audience(&self, email: &str, name: &str) -> Result<()> {
-        let audience_id = std::env::var("RESEND_AUDIENCE_ID")
-            .map_err(|_| anyhow!("RESEND_AUDIENCE_ID environment variable not set"))?;
+        let audience_id = self
+            .config
+            .audience_id
+            .clone()
+            .ok_or_else(|| anyhow!("RESEND_AUDIENCE_ID environment variable not set"))?;
 
         let (first_name, last_name) = if name.contains(' ') {
             let parts: Vec<&str> = name.splitn(2, ' ').collect();
@@ -924,15 +738,12 @@ This message was sent via the Canary Wallet contact form
             .with_last_name(last_name)
             .with_unsubscribed(false);
 
-        match self.resend.contacts.create(contact).await {
-            Ok(_) => {
-                tracing::info!("Marketing audience enrollment completed");
-                Ok(())
-            }
-            Err(_) => {
-                tracing::warn!("Marketing audience enrollment failed");
-                Ok(())
-            }
+        if self.resend.contacts.create(contact).await.is_ok() {
+            tracing::info!("Marketing audience enrollment completed");
+            Ok(())
+        } else {
+            tracing::warn!("Marketing audience enrollment failed");
+            Ok(())
         }
     }
 
@@ -975,27 +786,20 @@ This message was sent via the Canary Wallet contact form
     /// Queue multiple emails for background sending via the global email queue
     /// Returns Vec of Results - all success since emails are queued, not sent immediately
     /// Actual sending happens asynchronously with rate limiting and retries
-    pub async fn send_batch_emails(&self, emails: Vec<BatchEmailRequest>) -> Vec<Result<String>> {
-        if emails.is_empty() {
+    pub fn send_batch_emails(emails: Vec<BatchEmailRequest>) -> Vec<Result<String>> {
+        let count = emails.len();
+        if count == 0 {
             return Vec::new();
         }
 
         // Queue all emails for background processing
-        match email_queue::queue_emails(emails.clone()) {
-            Ok(_) => {
-                // Return success for all emails - they're queued and will be sent in background
-                emails
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, _)| Ok(format!("queued-{}", idx)))
-                    .collect()
-            }
+        match email_queue::queue_emails(emails) {
+            // Report success for every email: they are queued and sent in the background
+            Ok(()) => (0..count).map(|idx| Ok(format!("queued-{idx}"))).collect(),
             Err(e) => {
-                // Failed to queue - return error for all
-                eprintln!("❌ Failed to queue emails: {}", e);
-                emails
-                    .iter()
-                    .map(|_| Err(anyhow!("Failed to queue email: {}", e)))
+                eprintln!("❌ Failed to queue emails: {e}");
+                (0..count)
+                    .map(|_| Err(anyhow!("Failed to queue email: {e}")))
                     .collect()
             }
         }
@@ -1032,9 +836,7 @@ pub struct BatchEmailRequest {
 #[cfg(test)]
 mod privacy_tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::config::{EmailSettings, NetworkConfig, OperatingMode, SecretString};
 
     #[test]
     fn contact_email_replies_to_submitter_without_changing_sender() {
@@ -1061,48 +863,12 @@ mod privacy_tests {
             "Hello",
             None,
         );
-        assert!(serde_json::to_value(transactional)
-            .unwrap()
-            .get("reply_to")
-            .is_none());
-    }
-
-    struct EnvGuard {
-        restore_drill: Option<String>,
-        resend_api_key: Option<String>,
-        resend_from_email: Option<String>,
-        resend_from_name: Option<String>,
-        frontend_url: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn capture() -> Self {
-            Self {
-                restore_drill: std::env::var("CANARY_RESTORE_DRILL").ok(),
-                resend_api_key: std::env::var("RESEND_API_KEY").ok(),
-                resend_from_email: std::env::var("RESEND_FROM_EMAIL").ok(),
-                resend_from_name: std::env::var("RESEND_FROM_NAME").ok(),
-                frontend_url: std::env::var("FRONTEND_URL").ok(),
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            restore_env_var("CANARY_RESTORE_DRILL", self.restore_drill.clone());
-            restore_env_var("RESEND_API_KEY", self.resend_api_key.clone());
-            restore_env_var("RESEND_FROM_EMAIL", self.resend_from_email.clone());
-            restore_env_var("RESEND_FROM_NAME", self.resend_from_name.clone());
-            restore_env_var("FRONTEND_URL", self.frontend_url.clone());
-        }
-    }
-
-    fn restore_env_var(name: &str, value: Option<String>) {
-        if let Some(value) = value {
-            std::env::set_var(name, value);
-        } else {
-            std::env::remove_var(name);
-        }
+        assert!(
+            serde_json::to_value(transactional)
+                .unwrap()
+                .get("reply_to")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1125,20 +891,51 @@ mod privacy_tests {
         }
     }
 
+    fn email_config(restore_drill: bool, email: EmailSettings) -> AppConfig {
+        AppConfig::new_for_test(
+            NetworkConfig::Regtest,
+            None,
+            "127.0.0.1:3000".to_string(),
+            "./database".to_string(),
+            OperatingMode::Cloud,
+            Some("http://127.0.0.1".to_string()),
+            None,
+        )
+        .with_restore_drill(restore_drill)
+        .with_email(email)
+    }
+
+    fn configured_email() -> EmailSettings {
+        EmailSettings {
+            resend_api_key: Some(SecretString::new("re_present")),
+            resend_from_email: Some("alerts@example.invalid".to_string()),
+            resend_from_name: Some("Canary".to_string()),
+            ..EmailSettings::default()
+        }
+    }
+
     #[test]
-    fn from_env_is_disabled_during_restore_drill() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let env_guard = EnvGuard::capture();
-
-        std::env::set_var("CANARY_RESTORE_DRILL", "1");
-        std::env::set_var("RESEND_API_KEY", "re_present");
-        std::env::set_var("RESEND_FROM_EMAIL", "alerts@example.invalid");
-        std::env::set_var("RESEND_FROM_NAME", "Canary");
-        std::env::set_var("FRONTEND_URL", "http://127.0.0.1");
-
-        let error = EmailConfig::from_env().unwrap_err();
+    fn from_config_is_disabled_during_restore_drill() {
+        let error = EmailConfig::from_config(&email_config(true, configured_email())).unwrap_err();
         assert!(error.to_string().contains("restore drills"));
+    }
 
-        drop(env_guard);
+    #[test]
+    fn from_config_reports_missing_values_and_defaults_sender_name() {
+        let error =
+            EmailConfig::from_config(&email_config(false, EmailSettings::default())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "RESEND_API_KEY environment variable not set"
+        );
+
+        let email = EmailSettings {
+            resend_from_name: None,
+            ..configured_email()
+        };
+        let config = EmailConfig::from_config(&email_config(false, email)).unwrap();
+        assert_eq!(config.resend_from_name, "Canary Wallet");
+        assert_eq!(config.frontend_url, "http://127.0.0.1");
+        assert_eq!(config.contact_form_email, None);
     }
 }

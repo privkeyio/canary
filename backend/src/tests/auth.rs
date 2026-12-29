@@ -1,7 +1,7 @@
-use crate::auth::{authenticate_user, AuthService};
+use crate::auth::{AuthService, authenticate_user};
 use crate::config::{AppConfig, NetworkConfig, OperatingMode};
 use crate::handlers::auth::update_password_and_revoke_sessions;
-use crate::metadata::{MetadataDb, StripeEventClaim};
+use crate::metadata::{MetadataDb, StripeEventClaim, SubscriptionStatus};
 use crate::stripe_billing::{SubscriptionUpdate, TrialEndingNotification};
 use crate::subscription::SubscriptionTier;
 use tempfile::tempdir;
@@ -75,8 +75,10 @@ fn email_contact_otp_is_hashed_and_verified() {
     assert_ne!(stored_hash, "123456");
     assert!(auth_service.verify_email_contact_otp(&stored_hash, "123456"));
     assert!(!auth_service.verify_email_contact_otp(&stored_hash, "654321"));
-    assert!(!AuthService::new("different-jwt-secret".to_string(), None)
-        .verify_email_contact_otp(&stored_hash, "123456"));
+    assert!(
+        !AuthService::new("different-jwt-secret".to_string(), None)
+            .verify_email_contact_otp(&stored_hash, "123456")
+    );
     assert!(!auth_service.verify_email_contact_otp("123456", "123456"));
 }
 
@@ -91,21 +93,22 @@ async fn claims_stripe_events_only_once() {
     );
     let first = first.unwrap();
     let second = second.unwrap();
-    let claim_token = match (first, second) {
-        (StripeEventClaim::Claimed(token), StripeEventClaim::Active)
-        | (StripeEventClaim::Active, StripeEventClaim::Claimed(token)) => token,
-        _ => panic!("exactly one concurrent claim should succeed"),
+    let ((StripeEventClaim::Claimed(claim_token), StripeEventClaim::Active)
+    | (StripeEventClaim::Active, StripeEventClaim::Claimed(claim_token))) = (first, second)
+    else {
+        panic!("exactly one concurrent claim should succeed")
     };
-    assert!(db
-        .release_stripe_event("evt_test", &claim_token)
-        .await
-        .unwrap());
-    let second_token = match db.claim_stripe_event("evt_test").await.unwrap() {
-        StripeEventClaim::Claimed(token) => token,
-        _ => panic!("released claim should be reclaimed"),
+    assert!(
+        db.release_stripe_event("evt_test", &claim_token)
+            .await
+            .unwrap()
+    );
+    let StripeEventClaim::Claimed(second_token) = db.claim_stripe_event("evt_test").await.unwrap()
+    else {
+        panic!("released claim should be reclaimed")
     };
-    assert!(db
-        .complete_stripe_event_with_subscription_updates(
+    assert!(
+        db.complete_stripe_event_with_subscription_updates(
             "evt_test",
             &second_token,
             1_700_000_000,
@@ -113,7 +116,8 @@ async fn claims_stripe_events_only_once() {
             &[],
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(matches!(
         db.claim_stripe_event("evt_test").await.unwrap(),
         StripeEventClaim::Processed
@@ -134,14 +138,15 @@ async fn stripe_event_completion_rolls_back_subscription_updates_without_its_cla
         )
         .await
         .unwrap();
-    let claim_token = match db.claim_stripe_event("evt_transactional").await.unwrap() {
-        StripeEventClaim::Claimed(token) => token,
-        _ => panic!("event should be claimed"),
+    let StripeEventClaim::Claimed(claim_token) =
+        db.claim_stripe_event("evt_transactional").await.unwrap()
+    else {
+        panic!("event should be claimed")
     };
     let updates = [SubscriptionUpdate {
         user_id: user_id.clone(),
         subscription_tier: "personal".to_string(),
-        subscription_status: "active".to_string(),
+        subscription_status: SubscriptionStatus::Active,
         stripe_subscription_id: Some("sub_test".to_string()),
         subscription_started_at: None,
         subscription_ends_at: None,
@@ -152,8 +157,8 @@ async fn stripe_event_completion_rolls_back_subscription_updates_without_its_cla
         trial_end_timestamp: 1_700_000_000,
     }];
 
-    assert!(!db
-        .complete_stripe_event_with_subscription_updates(
+    assert!(
+        !db.complete_stripe_event_with_subscription_updates(
             "evt_transactional",
             "wrong-token",
             1_700_000_000,
@@ -161,21 +166,23 @@ async fn stripe_event_completion_rolls_back_subscription_updates_without_its_cla
             &notifications,
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
     assert_ne!(user.subscription_tier, SubscriptionTier::Personal);
     assert!(!matches!(
         db.claim_stripe_event("evt_transactional").await.unwrap(),
         StripeEventClaim::Processed
     ));
-    assert!(db
-        .get_pending_trial_ending_notifications("evt_transactional")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.get_pending_trial_ending_notifications("evt_transactional")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
-    assert!(db
-        .complete_stripe_event_with_subscription_updates(
+    assert!(
+        db.complete_stripe_event_with_subscription_updates(
             "evt_transactional",
             &claim_token,
             1_700_000_000,
@@ -183,10 +190,11 @@ async fn stripe_event_completion_rolls_back_subscription_updates_without_its_cla
             &notifications,
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
     assert_eq!(user.subscription_tier, SubscriptionTier::Personal);
-    assert_eq!(user.subscription_status, "active");
+    assert_eq!(user.subscription_status, SubscriptionStatus::Active);
     assert!(matches!(
         db.claim_stripe_event("evt_transactional").await.unwrap(),
         StripeEventClaim::Processed
@@ -214,21 +222,21 @@ async fn stale_stripe_events_do_not_overwrite_newer_subscription_state() {
         )
         .await
         .unwrap();
-    let newer_claim = match db.claim_stripe_event("evt_newer").await.unwrap() {
-        StripeEventClaim::Claimed(token) => token,
-        _ => panic!("event should be claimed"),
+    let StripeEventClaim::Claimed(newer_claim) = db.claim_stripe_event("evt_newer").await.unwrap()
+    else {
+        panic!("event should be claimed")
     };
     let active = [SubscriptionUpdate {
         user_id: user_id.clone(),
         subscription_tier: "team".to_string(),
-        subscription_status: "active".to_string(),
+        subscription_status: SubscriptionStatus::Active,
         stripe_subscription_id: Some("sub_new".to_string()),
         subscription_started_at: None,
         subscription_ends_at: None,
         trial_ends_at: None,
     }];
-    assert!(db
-        .complete_stripe_event_with_subscription_updates(
+    assert!(
+        db.complete_stripe_event_with_subscription_updates(
             "evt_newer",
             &newer_claim,
             2_000,
@@ -236,23 +244,24 @@ async fn stale_stripe_events_do_not_overwrite_newer_subscription_state() {
             &[],
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
-    let older_claim = match db.claim_stripe_event("evt_older").await.unwrap() {
-        StripeEventClaim::Claimed(token) => token,
-        _ => panic!("event should be claimed"),
+    let StripeEventClaim::Claimed(older_claim) = db.claim_stripe_event("evt_older").await.unwrap()
+    else {
+        panic!("event should be claimed")
     };
     let expired = [SubscriptionUpdate {
         user_id: user_id.clone(),
         subscription_tier: "personal".to_string(),
-        subscription_status: "expired".to_string(),
+        subscription_status: SubscriptionStatus::Expired,
         stripe_subscription_id: Some("sub_old".to_string()),
         subscription_started_at: None,
         subscription_ends_at: None,
         trial_ends_at: None,
     }];
-    assert!(db
-        .complete_stripe_event_with_subscription_updates(
+    assert!(
+        db.complete_stripe_event_with_subscription_updates(
             "evt_older",
             &older_claim,
             1_000,
@@ -260,27 +269,172 @@ async fn stale_stripe_events_do_not_overwrite_newer_subscription_state() {
             &[],
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
     let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
     assert_eq!(user.subscription_tier, SubscriptionTier::Team);
-    assert_eq!(user.subscription_status, "active");
+    assert_eq!(user.subscription_status, SubscriptionStatus::Active);
     assert_eq!(user.stripe_subscription_id.as_deref(), Some("sub_new"));
+}
+
+/// Stores one Stripe event's subscription updates, as the webhook handler
+/// does once it has reconciled them.
+async fn complete_stripe_event(
+    db: &MetadataDb,
+    event_id: &str,
+    event_created: i64,
+    updates: &[SubscriptionUpdate],
+) {
+    let StripeEventClaim::Claimed(claim) = db.claim_stripe_event(event_id).await.unwrap() else {
+        panic!("event should be claimed")
+    };
+    assert!(
+        db.complete_stripe_event_with_subscription_updates(
+            event_id,
+            &claim,
+            event_created,
+            updates,
+            &[],
+        )
+        .await
+        .unwrap()
+    );
+}
+
+fn reconciled_update(
+    user_id: &str,
+    subscription_id: &str,
+    status: SubscriptionStatus,
+) -> SubscriptionUpdate {
+    SubscriptionUpdate {
+        user_id: user_id.to_string(),
+        subscription_tier: "team".to_string(),
+        subscription_status: status,
+        stripe_subscription_id: Some(subscription_id.to_string()),
+        subscription_started_at: None,
+        subscription_ends_at: None,
+        trial_ends_at: None,
+    }
+}
+
+/// A checkout replaces trial X with paid subscription Y and cancels X, so
+/// Stripe sends `checkout.session.completed` (older) and then
+/// `customer.subscription.deleted` for X (newer). Both carry an update for Y
+/// once reconciled, so the user ends up active on Y in either order.
+#[tokio::test]
+async fn replacing_a_trial_leaves_the_user_on_the_new_subscription_in_either_order() {
+    for checkout_first in [true, false] {
+        let (db, _temp_dir) = create_cloud_test_db().await;
+        let user_id = db
+            .create_user(
+                "stripe-replace@example.com",
+                "hashedpassword",
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        complete_stripe_event(
+            &db,
+            "evt_trial",
+            1_000,
+            &[reconciled_update(
+                &user_id,
+                "sub_x",
+                SubscriptionStatus::Trialing,
+            )],
+        )
+        .await;
+
+        let checkout = [reconciled_update(
+            &user_id,
+            "sub_y",
+            SubscriptionStatus::Active,
+        )];
+        let deleted_with_replacement = [reconciled_update(
+            &user_id,
+            "sub_y",
+            SubscriptionStatus::Active,
+        )];
+        if checkout_first {
+            complete_stripe_event(&db, "evt_checkout", 2_000, &checkout).await;
+            complete_stripe_event(&db, "evt_deleted", 2_001, &deleted_with_replacement).await;
+        } else {
+            complete_stripe_event(&db, "evt_deleted", 2_001, &deleted_with_replacement).await;
+            complete_stripe_event(&db, "evt_checkout", 2_000, &checkout).await;
+        }
+
+        let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
+        assert_eq!(user.subscription_status, SubscriptionStatus::Active);
+        assert_eq!(user.stripe_subscription_id.as_deref(), Some("sub_y"));
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_subscription_that_is_not_current_does_not_expire_the_user() {
+    let (db, _temp_dir) = create_cloud_test_db().await;
+    let user_id = db
+        .create_user(
+            "stripe-deleted-old@example.com",
+            "hashedpassword",
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    complete_stripe_event(
+        &db,
+        "evt_active",
+        1_000,
+        &[reconciled_update(
+            &user_id,
+            "sub_y",
+            SubscriptionStatus::Active,
+        )],
+    )
+    .await;
+    // The expiry the handler stores for a deleted subscription without a
+    // live replacement, aimed at old trial X.
+    complete_stripe_event(
+        &db,
+        "evt_deleted_x",
+        2_000,
+        &[SubscriptionUpdate {
+            user_id: user_id.clone(),
+            subscription_tier: "keep_current".to_string(),
+            subscription_status: SubscriptionStatus::Expired,
+            stripe_subscription_id: Some("sub_x".to_string()),
+            subscription_started_at: None,
+            subscription_ends_at: None,
+            trial_ends_at: None,
+        }],
+    )
+    .await;
+
+    let user = db.get_user_by_id(&user_id).await.unwrap().unwrap();
+    assert_eq!(user.subscription_status, SubscriptionStatus::Active);
+    assert_eq!(user.stripe_subscription_id.as_deref(), Some("sub_y"));
 }
 
 #[tokio::test]
 async fn trial_ending_notification_is_claimed_only_once() {
     let (db, _temp_dir) = create_cloud_test_db().await;
-    let claim_token = match db.claim_stripe_event("evt_notification").await.unwrap() {
-        StripeEventClaim::Claimed(token) => token,
-        _ => panic!("event should be claimed"),
+    let StripeEventClaim::Claimed(claim_token) =
+        db.claim_stripe_event("evt_notification").await.unwrap()
+    else {
+        panic!("event should be claimed")
     };
     let notifications = [TrialEndingNotification {
         customer_id: "cus_notification".to_string(),
         trial_end_timestamp: 1_700_000_000,
     }];
-    assert!(db
-        .complete_stripe_event_with_subscription_updates(
+    assert!(
+        db.complete_stripe_event_with_subscription_updates(
             "evt_notification",
             &claim_token,
             1_700_000_000,
@@ -288,48 +442,55 @@ async fn trial_ending_notification_is_claimed_only_once() {
             &notifications,
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
     let concurrent_db = db.clone();
     let (first, second) = tokio::join!(
         db.claim_trial_ending_notification("evt_notification", "cus_notification"),
         concurrent_db.claim_trial_ending_notification("evt_notification", "cus_notification")
     );
-    let notification_claim = match (first.unwrap(), second.unwrap()) {
-        (Some(token), None) | (None, Some(token)) => token,
-        _ => panic!("exactly one notification delivery should be claimed"),
+    let ((Some(notification_claim), None) | (None, Some(notification_claim))) =
+        (first.unwrap(), second.unwrap())
+    else {
+        panic!("exactly one notification delivery should be claimed")
     };
-    assert!(db
-        .mark_trial_ending_notification_sent(
+    assert!(
+        db.mark_trial_ending_notification_sent(
             "evt_notification",
             "cus_notification",
             &notification_claim,
         )
         .await
-        .unwrap());
-    assert!(db
-        .get_pending_trial_ending_notifications("evt_notification")
-        .await
         .unwrap()
-        .is_empty());
+    );
+    assert!(
+        db.get_pending_trial_ending_notifications("evt_notification")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn stripe_event_claim_can_be_refreshed_only_by_its_owner() {
     let (db, _temp_dir) = create_cloud_test_db().await;
-    let claim_token = match db.claim_stripe_event("evt_refresh").await.unwrap() {
-        StripeEventClaim::Claimed(token) => token,
-        _ => panic!("event should be claimed"),
+    let StripeEventClaim::Claimed(claim_token) =
+        db.claim_stripe_event("evt_refresh").await.unwrap()
+    else {
+        panic!("event should be claimed")
     };
 
-    assert!(!db
-        .refresh_stripe_event_claim("evt_refresh", "wrong-token")
-        .await
-        .unwrap());
-    assert!(db
-        .refresh_stripe_event_claim("evt_refresh", &claim_token)
-        .await
-        .unwrap());
+    assert!(
+        !db.refresh_stripe_event_claim("evt_refresh", "wrong-token")
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.refresh_stripe_event_claim("evt_refresh", &claim_token)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -532,16 +693,33 @@ fn dummy_password_verification_runs_and_rejects_credentials() {
 
 #[test]
 fn password_hashing_uses_a_fresh_random_salt() {
-    let auth_service = AuthService::new("test-jwt-secret".to_string(), None);
-
-    let first_hash = auth_service.hash_password("same-password").unwrap();
-    let second_hash = auth_service.hash_password("same-password").unwrap();
+    let first_hash = AuthService::hash_password("same-password").unwrap();
+    let second_hash = AuthService::hash_password("same-password").unwrap();
 
     assert_ne!(first_hash, second_hash);
-    assert!(auth_service
-        .verify_password("same-password", &first_hash)
-        .unwrap());
-    assert!(auth_service
-        .verify_password("same-password", &second_hash)
-        .unwrap());
+    assert!(AuthService::verify_password("same-password", &first_hash).unwrap());
+    assert!(AuthService::verify_password("same-password", &second_hash).unwrap());
+}
+
+#[tokio::test]
+async fn async_password_helpers_hash_and_verify_on_the_blocking_pool() {
+    let hash = AuthService::hash_password_async("same-password")
+        .await
+        .unwrap();
+
+    assert!(
+        AuthService::verify_password_async("same-password", &hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !AuthService::verify_password_async("other-password", &hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !AuthService::verify_dummy_password_async("not-the-dummy-password")
+            .await
+            .unwrap()
+    );
 }

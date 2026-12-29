@@ -1,4 +1,8 @@
-use crate::config::NetworkConfig;
+//! Subscription tiers: per-tier wallet and contact limits and sync intervals, and
+//! whether a subscription is still active given its status and dates.
+
+use crate::config::{NetworkConfig, SyncIntervalOverrides};
+use crate::metadata::{SubscriptionStatus, WalletStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -7,90 +11,17 @@ pub enum SubscriptionTier {
     Team,
 }
 
-#[derive(Debug, Clone)]
-pub struct TierLimits {
-    pub max_wallets: Option<usize>,
-    pub max_contacts_per_wallet: Option<usize>,
-    pub sync_interval_secs: u64,
+/// Sync intervals, in seconds, for each cloud subscription tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierSyncIntervals {
+    pub personal_secs: u64,
+    pub team_secs: u64,
 }
 
-/// Decide whether a wallet should consume an active subscription slot.
-///
-/// Failed wallets are recoverable records, not active subscription slots, so
-/// they are kept inactive and excluded from position accounting.
-pub fn wallet_active_limit_decision(
-    status: &str,
-    wallet_limit: usize,
-    active_wallet_count: &mut usize,
-    non_failed_wallet_count: &mut usize,
-) -> (bool, Option<usize>) {
-    if status == "failed" {
-        return (false, None);
-    }
-
-    *non_failed_wallet_count += 1;
-    let wallet_position = *non_failed_wallet_count;
-    let should_be_active = *active_wallet_count < wallet_limit;
-    if should_be_active {
-        *active_wallet_count += 1;
-    }
-
-    (should_be_active, Some(wallet_position))
-}
-
-impl SubscriptionTier {
-    /// Get tier limits with network-aware sync intervals
-    ///
-    /// Sync intervals are designed to prevent overlapping sync operations:
-    /// - Regtest: Fast intervals (5s/10s) since syncs are instant
-    /// - Mainnet: Longer intervals (120s/600s) since syncs take 60+ seconds
-    pub fn limits(&self, network: &NetworkConfig) -> TierLimits {
-        let (personal_sync, team_sync) = self.get_sync_intervals(network);
-
-        match self {
-            Self::Personal => TierLimits {
-                max_wallets: Some(1),
-                max_contacts_per_wallet: Some(1),
-                sync_interval_secs: personal_sync,
-            },
-            Self::Team => TierLimits {
-                max_wallets: Some(5),
-                max_contacts_per_wallet: Some(5),
-                sync_interval_secs: team_sync,
-            },
-        }
-    }
-
-    /// Get network-appropriate sync intervals for this tier (cloud mode only)
-    /// This should only be called in cloud mode with subscription tiers
-    pub fn get_sync_intervals(&self, network: &NetworkConfig) -> (u64, u64) {
-        // Check for tier-specific environment variable overrides first
-        let env_personal = match network {
-            NetworkConfig::Regtest => std::env::var("CANARY_SYNC_INTERVAL_PERSONAL_REGTEST")
-                .ok()
-                .and_then(|s| s.parse().ok()),
-            NetworkConfig::Testnet => std::env::var("CANARY_SYNC_INTERVAL_PERSONAL_TESTNET")
-                .ok()
-                .and_then(|s| s.parse().ok()),
-            NetworkConfig::Mainnet => std::env::var("CANARY_SYNC_INTERVAL_PERSONAL_MAINNET")
-                .ok()
-                .and_then(|s| s.parse().ok()),
-        };
-
-        let env_team = match network {
-            NetworkConfig::Regtest => std::env::var("CANARY_SYNC_INTERVAL_TEAM_REGTEST")
-                .ok()
-                .and_then(|s| s.parse().ok()),
-            NetworkConfig::Testnet => std::env::var("CANARY_SYNC_INTERVAL_TEAM_TESTNET")
-                .ok()
-                .and_then(|s| s.parse().ok()),
-            NetworkConfig::Mainnet => std::env::var("CANARY_SYNC_INTERVAL_TEAM_MAINNET")
-                .ok()
-                .and_then(|s| s.parse().ok()),
-        };
-
-        // Cloud tier-specific defaults
-        let (default_personal, default_team) = match network {
+impl TierSyncIntervals {
+    /// Network defaults, chosen so that syncs do not overlap.
+    pub fn defaults_for(network: &NetworkConfig) -> Self {
+        let (personal_secs, team_secs) = match network {
             NetworkConfig::Regtest => {
                 // Moderate intervals for regtest to prevent startup conflicts
                 (30, 15) // 30s Personal, 15s Team
@@ -105,46 +36,136 @@ impl SubscriptionTier {
                 (600, 120) // 600s (10min) Personal, 120s (2min) Team
             }
         };
+        Self {
+            personal_secs,
+            team_secs,
+        }
+    }
 
-        (
-            env_personal.unwrap_or(default_personal),
-            env_team.unwrap_or(default_team),
-        )
+    /// Applies the operator's `CANARY_SYNC_INTERVAL_{TIER}_{NETWORK}` overrides.
+    #[must_use]
+    pub fn with_overrides(self, overrides: SyncIntervalOverrides) -> Self {
+        Self {
+            personal_secs: overrides.personal_secs.unwrap_or(self.personal_secs),
+            team_secs: overrides.team_secs.unwrap_or(self.team_secs),
+        }
+    }
+
+    /// The interval for `tier`.
+    pub fn for_tier(self, tier: SubscriptionTier) -> u64 {
+        match tier {
+            SubscriptionTier::Personal => self.personal_secs,
+            SubscriptionTier::Team => self.team_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TierLimits {
+    pub max_wallets: Option<usize>,
+    pub max_contacts_per_wallet: Option<usize>,
+    pub sync_interval_secs: u64,
+}
+
+/// Decide whether a wallet should consume an active subscription slot.
+///
+/// Failed wallets are recoverable records, not active subscription slots, so
+/// they are kept inactive and excluded from position accounting.
+pub fn wallet_active_limit_decision(
+    status: WalletStatus,
+    wallet_limit: usize,
+    active_wallet_count: &mut usize,
+    non_failed_wallet_count: &mut usize,
+) -> (bool, Option<usize>) {
+    if status == WalletStatus::Failed {
+        return (false, None);
+    }
+
+    *non_failed_wallet_count += 1;
+    let wallet_position = *non_failed_wallet_count;
+    let should_be_active = *active_wallet_count < wallet_limit;
+    if should_be_active {
+        *active_wallet_count += 1;
+    }
+
+    (should_be_active, Some(wallet_position))
+}
+
+impl SubscriptionTier {
+    /// Get tier limits with the given cloud sync intervals.
+    pub fn limits(self, sync_intervals: TierSyncIntervals) -> TierLimits {
+        match self {
+            Self::Personal => TierLimits {
+                max_wallets: Some(Self::Personal.max_wallets()),
+                max_contacts_per_wallet: Some(Self::Personal.max_contacts_per_wallet()),
+                sync_interval_secs: sync_intervals.personal_secs,
+            },
+            Self::Team => TierLimits {
+                max_wallets: Some(Self::Team.max_wallets()),
+                max_contacts_per_wallet: Some(Self::Team.max_contacts_per_wallet()),
+                sync_interval_secs: sync_intervals.team_secs,
+            },
+        }
     }
 
     /// Get limits for API limit checking - uses reasonable default intervals
     /// This is used by API endpoints where network config isn't available
-    pub fn limits_for_api(&self) -> TierLimits {
+    pub fn limits_for_api(self) -> TierLimits {
         // For API limit checking, we use moderate intervals since it doesn't affect sync
         // The important part is the wallet/contact count limits, not the sync intervals
         match self {
             Self::Personal => TierLimits {
-                max_wallets: Some(1),
-                max_contacts_per_wallet: Some(1),
+                max_wallets: Some(Self::Personal.max_wallets()),
+                max_contacts_per_wallet: Some(Self::Personal.max_contacts_per_wallet()),
                 sync_interval_secs: 60, // Default interval for API context
             },
             Self::Team => TierLimits {
-                max_wallets: Some(5),
-                max_contacts_per_wallet: Some(5),
+                max_wallets: Some(Self::Team.max_wallets()),
+                max_contacts_per_wallet: Some(Self::Team.max_contacts_per_wallet()),
                 sync_interval_secs: 60, // Default interval for API context
             },
         }
     }
 
-    pub fn as_str(&self) -> &'static str {
+    /// Maximum number of active wallets on this tier.
+    pub const fn max_wallets(self) -> usize {
+        match self {
+            Self::Personal => 1,
+            Self::Team => 5,
+        }
+    }
+
+    /// Maximum number of active contacts per wallet on this tier.
+    pub const fn max_contacts_per_wallet(self) -> usize {
+        match self {
+            Self::Personal => 1,
+            Self::Team => 5,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Personal => "personal",
             Self::Team => "team",
         }
     }
+
+    /// Every tier. The match below fails to compile when a variant is added,
+    /// as a reminder to list it here.
+    pub const ALL: [Self; 2] = {
+        match Self::Personal {
+            Self::Personal | Self::Team => {}
+        }
+        [Self::Personal, Self::Team]
+    };
 }
 
 impl From<&str> for SubscriptionTier {
     fn from(s: &str) -> Self {
         match s {
-            "personal" => Self::Personal,
             "team" => Self::Team,
-            _ => Self::Personal, // Default fallback
+            // "personal" and unknown tiers get Personal limits
+            _ => Self::Personal,
         }
     }
 }
@@ -192,17 +213,17 @@ fn is_future_datetime(date_str: &str) -> Option<bool> {
 /// Check if a subscription is currently active
 ///
 /// A subscription is active if:
-/// - Status is "active", OR
-/// - Status is "trialing" AND trial_ends_at is in the future, OR
-/// - Status is "canceled" AND subscription_ends_at is in the future
+/// - Status is `Active`, OR
+/// - Status is `Trialing` AND `trial_ends_at` is in the future, OR
+/// - Status is `Canceled` AND `subscription_ends_at` is in the future
 pub fn is_subscription_active(
-    subscription_status: &str,
+    subscription_status: SubscriptionStatus,
     trial_ends_at: Option<&str>,
     subscription_ends_at: Option<&str>,
 ) -> bool {
     match subscription_status {
-        "active" => true,
-        "trialing" => {
+        SubscriptionStatus::Active => true,
+        SubscriptionStatus::Trialing => {
             if let Some(trial_ends_at_str) = trial_ends_at {
                 // Assume active if parse fails (shouldn't happen with valid DB data)
                 is_future_datetime(trial_ends_at_str).unwrap_or(true)
@@ -210,47 +231,48 @@ pub fn is_subscription_active(
                 true // If no trial_ends_at, assume active
             }
         }
-        "canceled" => {
+        SubscriptionStatus::Canceled => {
             // Active if subscription_ends_at is in the future (user paid for remaining period).
             // Fail closed: if missing or unparseable, treat as inactive.
             subscription_ends_at
                 .and_then(is_future_datetime)
                 .unwrap_or(false)
         }
-        _ => false,
+        SubscriptionStatus::Pending | SubscriptionStatus::PastDue | SubscriptionStatus::Expired => {
+            false
+        }
     }
 }
 
 /// Get the effective subscription status for display
 ///
-/// Returns "expired" if trial has ended, otherwise returns the original status
+/// Returns `Expired` if trial has ended, otherwise returns the original status
 pub fn get_effective_subscription_status(
-    subscription_status: &str,
+    subscription_status: SubscriptionStatus,
     trial_ends_at: Option<&str>,
-) -> String {
-    if subscription_status == "trialing" {
-        if let Some(trial_ends_at_str) = trial_ends_at {
-            if let Some(trial_ends_at) = parse_datetime(trial_ends_at_str) {
-                let now = chrono::Utc::now().naive_utc();
-                if trial_ends_at < now {
-                    return "expired".to_string();
-                }
-            }
+) -> SubscriptionStatus {
+    if subscription_status == SubscriptionStatus::Trialing
+        && let Some(trial_ends_at_str) = trial_ends_at
+        && let Some(trial_ends_at) = parse_datetime(trial_ends_at_str)
+    {
+        let now = chrono::Utc::now().naive_utc();
+        if trial_ends_at < now {
+            return SubscriptionStatus::Expired;
         }
     }
-    subscription_status.to_string()
+    subscription_status
 }
 
 /// Generic limit checker that works for any resource type
 pub fn check_limit(current: usize, limit: Option<usize>, resource: &str) -> Result<(), LimitError> {
-    if let Some(max) = limit {
-        if current >= max {
-            return Err(LimitError {
-                resource: resource.to_string(),
-                current,
-                limit: max,
-            });
-        }
+    if let Some(max) = limit
+        && current >= max
+    {
+        return Err(LimitError {
+            resource: resource.to_string(),
+            current,
+            limit: max,
+        });
     }
     Ok(())
 }
@@ -261,38 +283,44 @@ mod tests {
 
     #[test]
     fn test_tier_specific_intervals() {
-        // Set tier-specific environment variables
-        std::env::set_var("CANARY_SYNC_INTERVAL_PERSONAL_MAINNET", "15");
-        std::env::set_var("CANARY_SYNC_INTERVAL_TEAM_MAINNET", "30");
+        let intervals = TierSyncIntervals::defaults_for(&NetworkConfig::Mainnet).with_overrides(
+            SyncIntervalOverrides {
+                personal_secs: Some(15),
+                team_secs: Some(30),
+            },
+        );
+        assert_eq!(intervals.personal_secs, 15);
+        assert_eq!(intervals.team_secs, 30);
+        assert_eq!(intervals.for_tier(SubscriptionTier::Personal), 15);
+        assert_eq!(intervals.for_tier(SubscriptionTier::Team), 30);
 
-        let (personal, team) =
-            SubscriptionTier::Personal.get_sync_intervals(&NetworkConfig::Mainnet);
-        assert_eq!(personal, 15);
-        assert_eq!(team, 30);
-
-        // Clean up
-        std::env::remove_var("CANARY_SYNC_INTERVAL_PERSONAL_MAINNET");
-        std::env::remove_var("CANARY_SYNC_INTERVAL_TEAM_MAINNET");
+        let partial = TierSyncIntervals::defaults_for(&NetworkConfig::Mainnet).with_overrides(
+            SyncIntervalOverrides {
+                personal_secs: None,
+                team_secs: Some(30),
+            },
+        );
+        assert_eq!(partial.personal_secs, 600);
+        assert_eq!(partial.team_secs, 30);
     }
 
     #[test]
     fn test_defaults_when_no_env_vars() {
-        // Clear all sync interval environment variables
-        std::env::remove_var("CANARY_SYNC_INTERVAL");
-        std::env::remove_var("CANARY_SYNC_INTERVAL_PERSONAL_MAINNET");
-        std::env::remove_var("CANARY_SYNC_INTERVAL_TEAM_MAINNET");
-
-        let (personal, team) =
-            SubscriptionTier::Personal.get_sync_intervals(&NetworkConfig::Mainnet);
-        assert_eq!(personal, 600); // Mainnet default for Personal
-        assert_eq!(team, 120); // Mainnet default for Team
+        let intervals = TierSyncIntervals::defaults_for(&NetworkConfig::Mainnet)
+            .with_overrides(SyncIntervalOverrides::default());
+        assert_eq!(intervals.personal_secs, 600); // Mainnet default for Personal
+        assert_eq!(intervals.team_secs, 120); // Mainnet default for Team
     }
 
     #[test]
     fn test_is_subscription_active_with_active_status() {
-        assert!(is_subscription_active("active", None, None));
         assert!(is_subscription_active(
-            "active",
+            SubscriptionStatus::Active,
+            None,
+            None
+        ));
+        assert!(is_subscription_active(
+            SubscriptionStatus::Active,
             Some("2025-01-01 00:00:00"),
             None
         ));
@@ -303,7 +331,11 @@ mod tests {
         // Trial ends in the future
         let future_date = chrono::Utc::now().naive_utc() + chrono::Duration::days(30);
         let future_str = future_date.format("%Y-%m-%d %H:%M:%S").to_string();
-        assert!(is_subscription_active("trialing", Some(&future_str), None));
+        assert!(is_subscription_active(
+            SubscriptionStatus::Trialing,
+            Some(&future_str),
+            None
+        ));
     }
 
     #[test]
@@ -311,7 +343,11 @@ mod tests {
         // Trial ended in the past
         let past_date = chrono::Utc::now().naive_utc() - chrono::Duration::days(30);
         let past_str = past_date.format("%Y-%m-%d %H:%M:%S").to_string();
-        assert!(!is_subscription_active("trialing", Some(&past_str), None));
+        assert!(!is_subscription_active(
+            SubscriptionStatus::Trialing,
+            Some(&past_str),
+            None
+        ));
     }
 
     #[test]
@@ -319,19 +355,39 @@ mod tests {
         let future = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
         let past = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
 
-        assert!(is_subscription_active("trialing", Some(&future), None));
+        assert!(is_subscription_active(
+            SubscriptionStatus::Trialing,
+            Some(&future),
+            None
+        ));
         assert_eq!(
-            get_effective_subscription_status("trialing", Some(&past)),
-            "expired"
+            get_effective_subscription_status(SubscriptionStatus::Trialing, Some(&past)),
+            SubscriptionStatus::Expired
         );
     }
 
     #[test]
     fn test_is_subscription_active_with_other_statuses() {
-        assert!(!is_subscription_active("expired", None, None));
-        assert!(!is_subscription_active("canceled", None, None));
-        assert!(!is_subscription_active("past_due", None, None));
-        assert!(!is_subscription_active("pending", None, None));
+        assert!(!is_subscription_active(
+            SubscriptionStatus::Expired,
+            None,
+            None
+        ));
+        assert!(!is_subscription_active(
+            SubscriptionStatus::Canceled,
+            None,
+            None
+        ));
+        assert!(!is_subscription_active(
+            SubscriptionStatus::PastDue,
+            None,
+            None
+        ));
+        assert!(!is_subscription_active(
+            SubscriptionStatus::Pending,
+            None,
+            None
+        ));
     }
 
     #[test]
@@ -339,7 +395,11 @@ mod tests {
         // Canceled but subscription_ends_at is in the future — should be active
         let future_date = chrono::Utc::now().naive_utc() + chrono::Duration::days(15);
         let future_str = future_date.format("%Y-%m-%d %H:%M:%S").to_string();
-        assert!(is_subscription_active("canceled", None, Some(&future_str)));
+        assert!(is_subscription_active(
+            SubscriptionStatus::Canceled,
+            None,
+            Some(&future_str)
+        ));
     }
 
     #[test]
@@ -347,14 +407,18 @@ mod tests {
         // Canceled and subscription_ends_at is in the past — should be inactive
         let past_date = chrono::Utc::now().naive_utc() - chrono::Duration::days(5);
         let past_str = past_date.format("%Y-%m-%d %H:%M:%S").to_string();
-        assert!(!is_subscription_active("canceled", None, Some(&past_str)));
+        assert!(!is_subscription_active(
+            SubscriptionStatus::Canceled,
+            None,
+            Some(&past_str)
+        ));
     }
 
     #[test]
     fn test_is_subscription_active_with_canceled_invalid_date() {
         // Canceled with invalid date format — should fail closed (inactive)
         assert!(!is_subscription_active(
-            "canceled",
+            SubscriptionStatus::Canceled,
             None,
             Some("not-a-date")
         ));
@@ -362,7 +426,10 @@ mod tests {
 
     #[test]
     fn test_get_effective_subscription_status_active() {
-        assert_eq!(get_effective_subscription_status("active", None), "active");
+        assert_eq!(
+            get_effective_subscription_status(SubscriptionStatus::Active, None),
+            SubscriptionStatus::Active
+        );
     }
 
     #[test]
@@ -370,8 +437,8 @@ mod tests {
         let future_date = chrono::Utc::now().naive_utc() + chrono::Duration::days(30);
         let future_str = future_date.format("%Y-%m-%d %H:%M:%S").to_string();
         assert_eq!(
-            get_effective_subscription_status("trialing", Some(&future_str)),
-            "trialing"
+            get_effective_subscription_status(SubscriptionStatus::Trialing, Some(&future_str)),
+            SubscriptionStatus::Trialing
         );
     }
 
@@ -380,20 +447,20 @@ mod tests {
         let past_date = chrono::Utc::now().naive_utc() - chrono::Duration::days(30);
         let past_str = past_date.format("%Y-%m-%d %H:%M:%S").to_string();
         assert_eq!(
-            get_effective_subscription_status("trialing", Some(&past_str)),
-            "expired"
+            get_effective_subscription_status(SubscriptionStatus::Trialing, Some(&past_str)),
+            SubscriptionStatus::Expired
         );
     }
 
     #[test]
     fn test_get_effective_subscription_status_other_statuses() {
         assert_eq!(
-            get_effective_subscription_status("expired", None),
-            "expired"
+            get_effective_subscription_status(SubscriptionStatus::Expired, None),
+            SubscriptionStatus::Expired
         );
         assert_eq!(
-            get_effective_subscription_status("canceled", None),
-            "canceled"
+            get_effective_subscription_status(SubscriptionStatus::Canceled, None),
+            SubscriptionStatus::Canceled
         );
     }
 }

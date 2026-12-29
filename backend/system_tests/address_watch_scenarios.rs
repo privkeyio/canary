@@ -1,6 +1,7 @@
 mod common;
 use common::docker_environment::IsolatedTestEnvironment;
 
+use canary::metadata::{WalletStatus, WalletType};
 use canary::subscription::SubscriptionTier;
 use canary::wallet::WalletCreationService;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use tokio::time::sleep;
 
 /// System tests for single-address watch scenarios.
 #[tokio::test]
-#[ignore] // System test - requires Docker
+#[ignore = "requires the Docker regtest environment; run via run-system-tests.sh"]
 async fn test_unused_bech32_address_watch_becomes_ready_after_empty_sync() {
     let env = IsolatedTestEnvironment::new()
         .await
@@ -43,8 +44,8 @@ async fn test_unused_bech32_address_watch_becomes_ready_after_empty_sync() {
         .await
         .expect("Failed to create unused address watch");
 
-    assert_eq!(created_wallet.status, "pending");
-    assert_eq!(created_wallet.wallet_type, "address");
+    assert_eq!(created_wallet.status, WalletStatus::Pending);
+    assert_eq!(created_wallet.wallet_type, WalletType::Address);
 
     let start = std::time::Instant::now();
     let timeout = Duration::from_secs(30);
@@ -56,8 +57,8 @@ async fn test_unused_bech32_address_watch_becomes_ready_after_empty_sync() {
             .expect("Failed to fetch address watch")
             .expect("Address watch missing from database");
 
-        if wallet.status == "ready" {
-            assert_eq!(wallet.wallet_type, "address");
+        if wallet.status == WalletStatus::Ready {
+            assert_eq!(wallet.wallet_type, WalletType::Address);
             assert_eq!(wallet.balance_total, Some(0));
             assert!(
                 wallet.last_synced_at.is_some(),
@@ -75,14 +76,13 @@ async fn test_unused_bech32_address_watch_becomes_ready_after_empty_sync() {
             return;
         }
 
-        if start.elapsed() > timeout {
-            panic!(
-                "Address watch {} stayed {} after {:?}",
-                created_wallet.checksum,
-                wallet.status,
-                start.elapsed()
-            );
-        }
+        assert!(
+            start.elapsed() <= timeout,
+            "Address watch {} stayed {} after {:?}",
+            created_wallet.checksum,
+            wallet.status,
+            start.elapsed()
+        );
 
         env.wallet_manager
             .sync_tier_parallel(SubscriptionTier::Team)

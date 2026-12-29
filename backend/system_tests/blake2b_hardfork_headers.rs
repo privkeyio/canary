@@ -1,12 +1,12 @@
 //! End to end check that Canary reads a post-hardfork block header off the wire.
 //!
-//! Bitcoin Knots' BLAKE2b proof-of-work hardfork made the block header self-describing: past the
-//! activation height it may carry 84 bytes beyond the historical 80, and its block id is a BLAKE2b
-//! digest rather than SHA256d. Stock rust-bitcoin parses 80 bytes and rejects the remainder, which
+//! Bitcoin Knots' `BLAKE2b` proof-of-work hardfork made the block header self-describing: past the
+//! activation height it may carry 84 bytes beyond the historical 80, and its block id is a `BLAKE2b`
+//! digest rather than `SHA256d`. Stock rust-bitcoin parses 80 bytes and rejects the remainder, which
 //! is the "data not consumed entirely when explicitly deserializing" failure that stops a sync.
 //!
 //! This drives the real `ElectrumClient` over a real socket against a fake Electrum server, so it
-//! covers the whole chain: canary -> bdk_electrum's dependency electrum-client -> rust-bitcoin.
+//! covers the whole chain: canary -> `bdk_electrum`'s dependency electrum-client -> rust-bitcoin.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -18,7 +18,7 @@ use canary::electrum::ElectrumClient;
 /// v29.4.1.knots20260508. 164 bytes.
 const V2_HEADER_HEX: &str = "000000a01f1e1d1c1b1a191817161514131211100f0e0d0c0b0a0908070605040302010000112233445566778899aabbccddeeff00102030405060708090a0b0c0d0e0f0a8913577ffff001d0df0ad0b44332211efcdab89ffeeddccbbaa998877665544332211005802000003001c000000000000000000000000000000000040d10c008967452301efcdab8967452301efcdab8967452301efcdab8967452301efcdab";
 
-/// The effective block time. The wire carries 1_999_999_400 with a `time_offset` of 600, so a
+/// The effective block time. The wire carries `1_999_999_400` with a `time_offset` of 600, so a
 /// decoder that ignores the offset returns the wrong timestamp here.
 const V2_EFFECTIVE_TIME: u64 = 2_000_000_000;
 
@@ -35,9 +35,8 @@ fn fake_electrum_server(header_hex: &'static str) -> String {
 
     thread::spawn(move || {
         for stream in listener.incoming() {
-            let mut stream = match stream {
-                Ok(s) => s,
-                Err(_) => continue,
+            let Ok(mut stream) = stream else {
+                continue;
             };
             let reader = BufReader::new(stream.try_clone().expect("clone"));
             thread::spawn(move || {
@@ -56,7 +55,8 @@ fn fake_electrum_server(header_hex: &'static str) -> String {
                         // The batch call bdk_electrum uses to build the chain tip. Protocol 1.6
                         // sends an array; the pre-1.6 form concatenates into one blob.
                         "blockchain.block.headers" => {
-                            let count = req["params"][1].as_u64().unwrap_or(0) as usize;
+                            let count = usize::try_from(req["params"][1].as_u64().unwrap_or(0))
+                                .expect("count");
                             serde_json::json!({
                                 "count": count,
                                 "max": 2016,
@@ -70,7 +70,7 @@ fn fake_electrum_server(header_hex: &'static str) -> String {
                         "id": req["id"].clone(),
                         "result": result,
                     });
-                    if writeln!(stream, "{}", response).is_err() {
+                    if writeln!(stream, "{response}").is_err() {
                         break;
                     }
                     let _ = stream.flush();
@@ -79,7 +79,7 @@ fn fake_electrum_server(header_hex: &'static str) -> String {
         }
     });
 
-    format!("tcp://{}", addr)
+    format!("tcp://{addr}")
 }
 
 #[tokio::test]

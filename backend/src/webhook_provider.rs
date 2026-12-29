@@ -1,21 +1,24 @@
+//! JSON webhook notification provider for self-hosted mode: the versioned payload,
+//! URL validation and redaction, and delivery under the outbound address policy.
+
 use crate::message_formatter::{FilteredNotificationContent, MessageFormatter};
 use crate::metadata::{
     Contact, Language, NotificationContentFields, NotificationMethod, ProviderType,
     TransactionNotification,
 };
 use crate::notifications::{
-    notification_methods_for_provider, NotificationProvider, NotificationResult, ProviderInfo,
+    NotificationProvider, NotificationResult, ProviderInfo, notification_methods_for_provider,
 };
 use crate::outbound_target::{
-    client_for_outbound_url, validate_outbound_url, OutboundTargetPolicy,
+    OutboundTargetPolicy, client_for_outbound_url, validate_outbound_url,
 };
 use crate::test_notification::{
-    format_generic_webhook_test_notification, format_saved_test_notification,
-    TestNotificationConfig, WebhookTestConfig,
+    TestNotificationConfig, WebhookTestConfig, format_generic_webhook_test_notification,
+    format_saved_test_notification,
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use futures::{stream, StreamExt};
+use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
@@ -72,7 +75,7 @@ impl WebhookPayload {
     pub fn for_notification(
         notification: &TransactionNotification,
         wallet_name: &str,
-        language: &Language,
+        language: Language,
         wallet_balance_sats: Option<i64>,
         content_fields: NotificationContentFields,
     ) -> Self {
@@ -101,7 +104,7 @@ impl WebhookPayload {
         }
     }
 
-    pub fn test(language: &Language) -> Self {
+    pub fn test(language: Language) -> Self {
         let copy = format_generic_webhook_test_notification(language);
         Self {
             schema_version: WEBHOOK_SCHEMA_VERSION,
@@ -116,7 +119,7 @@ impl WebhookPayload {
         }
     }
 
-    pub fn saved_test(language: &Language, config: &TestNotificationConfig) -> Self {
+    pub fn saved_test(language: Language, config: &TestNotificationConfig) -> Self {
         let copy = format_saved_test_notification(config, language);
         Self {
             schema_version: WEBHOOK_SCHEMA_VERSION,
@@ -168,8 +171,7 @@ pub async fn validate_webhook_url(input: &str) -> Result<String, String> {
     }
     if trimmed.len() > WEBHOOK_MAX_URL_LENGTH {
         return Err(format!(
-            "Webhook URL must be at most {} characters",
-            WEBHOOK_MAX_URL_LENGTH
+            "Webhook URL must be at most {WEBHOOK_MAX_URL_LENGTH} characters"
         ));
     }
     let authority = trimmed
@@ -199,8 +201,7 @@ pub async fn validate_webhook_url(input: &str) -> Result<String, String> {
     let canonical = url.to_string();
     if canonical.len() > WEBHOOK_MAX_URL_LENGTH {
         return Err(format!(
-            "Webhook URL must be at most {} characters",
-            WEBHOOK_MAX_URL_LENGTH
+            "Webhook URL must be at most {WEBHOOK_MAX_URL_LENGTH} characters"
         ));
     }
     validate_outbound_url(&canonical, OutboundTargetPolicy::SelfHostedWebhook).await?;
@@ -245,7 +246,6 @@ impl WebhookProvider {
         Self { test_client: None }
     }
 
-    #[allow(dead_code)] // Used by unit tests with local disposable receivers.
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             test_client: Some(client),
@@ -253,19 +253,17 @@ impl WebhookProvider {
     }
 
     pub async fn send_payload(&self, url: &str, payload: &WebhookPayload) -> NotificationResult {
-        let client = match &self.test_client {
-            Some(client) => client.clone(),
-            None => {
-                let parsed_url = match Url::parse(url) {
-                    Ok(parsed_url) => parsed_url,
-                    Err(_) => return blocked_target_result(),
-                };
-                match client_for_outbound_url(&parsed_url, OutboundTargetPolicy::SelfHostedWebhook)
-                    .await
-                {
-                    Ok(client) => client,
-                    Err(_) => return blocked_target_result(),
-                }
+        let client = if let Some(client) = &self.test_client {
+            client.clone()
+        } else {
+            let Ok(parsed_url) = Url::parse(url) else {
+                return blocked_target_result();
+            };
+            match client_for_outbound_url(&parsed_url, OutboundTargetPolicy::SelfHostedWebhook)
+                .await
+            {
+                Ok(client) => client,
+                Err(_) => return blocked_target_result(),
             }
         };
         match client.post(url).json(payload).send().await {
@@ -325,7 +323,7 @@ impl NotificationProvider for WebhookProvider {
                 let payload = WebhookPayload::for_notification(
                     notification,
                     wallet_name,
-                    user_language,
+                    *user_language,
                     wallet_balance_sats,
                     method.content_fields,
                 );
