@@ -35,6 +35,10 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 
+# The base image ships busybox 1.38.0-r9, which has CVE-2026-124747. Pinned like the backend's
+# packages, so the build fails once Alpine replaces this revision. Bump the pin when it does.
+RUN apk add --no-cache busybox=1.38.0-r13 busybox-binsh=1.38.0-r13 ssl_client=1.38.0-r13
+
 # Create non-root user
 RUN addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 nextjs
